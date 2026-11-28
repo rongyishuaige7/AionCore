@@ -347,7 +347,13 @@ impl ClaudeAdapter {
                     id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
                     manual,
                     epoch: 0,
+                    pre_tokens: v.pointer("/compact_metadata/pre_tokens").and_then(Value::as_u64),
                 }]
+            }
+            // `{"subtype":"status","status":"compacting"}` opens a compaction (manual
+            // or auto); `requesting` and `null` say nothing about the context.
+            "status" if v.get("status").and_then(Value::as_str) == Some("compacting") => {
+                vec![SessionEvent::ContextCompacting]
             }
             // network backoff + the no-chunk compaction window both = liveness.
             "api_retry" | "compacting" => vec![SessionEvent::Heartbeat],
@@ -879,11 +885,15 @@ impl ClaudeAdapter {
                 // `last_call_tokens`). Live-captured tail of a four-call turn:
                 // `{input_tokens:2, cache_creation:79, cache_read:27386, output:5}`
                 // = 27_472, against an aggregate of 107_974.
+                // The same figure also goes out at once, so the indicator follows a
+                // long turn call by call instead of waiting for its `result`.
+                let mut measured = None;
                 if let Some(usage) = event.and_then(|e| e.get("usage")).and_then(Value::as_object) {
                     if v.get("parent_tool_use_id").is_none_or(Value::is_null)
                         && let Some(occupancy) = primary_call_tokens(usage)
                     {
                         self.last_call_tokens = Some(occupancy);
+                        measured = Some(SessionEvent::ContextMeasured { tokens: occupancy });
                     }
                     self.turn_thought_tokens += usage
                         .get("output_tokens_details")
@@ -896,21 +906,23 @@ impl ClaudeAdapter {
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let mut out: Vec<SessionEvent> = measured.into_iter().collect();
                 match stop_reason {
                     // Turn continues — a tool round follows. No fold.
-                    "" | "tool_use" => Vec::new(),
+                    "" | "tool_use" => {}
                     // Any terminal stop_reason → real-time turn end. Map via the shared
                     // outcome helper (reads `delta.stop_reason`); empty result_text
                     // (content streamed already), is_error:false (errors arrive on the
                     // result frame).
-                    _ => vec![SessionEvent::TurnResult {
+                    _ => out.push(SessionEvent::TurnResult {
                         is_error: false,
                         api_error_status: None,
                         result_text: String::new(),
                         epoch: 0,
                         outcome: Self::result_outcome(event.and_then(|e| e.get("delta")).unwrap_or(&Value::Null)),
-                    }],
+                    }),
                 }
+                out
             }
             // genuinely unknown sub-type → opaque escape hatch (I8/I13, never panic).
             _ => vec![SessionEvent::AdapterSpecific {
@@ -2173,6 +2185,56 @@ mod tests {
             )),
             "end_turn → real-time TurnResult{{is_error:false, EndTurn}}, got {evs:?}"
         );
+    }
+
+    /// Each main-agent call's occupancy goes out as the call closes, so the
+    /// indicator follows a long turn; a subagent's calls fill another context.
+    #[test]
+    fn message_delta_reports_main_call_occupancy_live() {
+        let frame = |parent: &str, stop: &str| {
+            format!(
+                r#"{{"type":"stream_event"{parent},"event":{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}},"usage":{{"input_tokens":2,"cache_creation_input_tokens":79,"cache_read_input_tokens":27386,"output_tokens":5}}}}}}"#
+            )
+        };
+        assert_eq!(
+            stream_events(&frame("", "tool_use")),
+            vec![SessionEvent::ContextMeasured { tokens: 27_472 }]
+        );
+        assert!(matches!(
+            stream_events(&frame("", "end_turn")).as_slice(),
+            [
+                SessionEvent::ContextMeasured { tokens: 27_472 },
+                SessionEvent::TurnResult { .. }
+            ]
+        ));
+        let sub = stream_events(&frame(r#","parent_tool_use_id":"toolu_1""#, "tool_use"));
+        assert!(sub.is_empty(), "a subagent call is not the main context, got {sub:?}");
+    }
+
+    /// Live-checked against the 2.1.295 binary: a compaction opens with
+    /// `system/status` `compacting` and closes with `compact_boundary`, whose
+    /// `compact_metadata.pre_tokens` is always present.
+    #[test]
+    fn compaction_frames_open_and_close_with_their_figures() {
+        assert_eq!(
+            stream_events(r#"{"type":"system","subtype":"status","status":"compacting"}"#),
+            vec![SessionEvent::ContextCompacting]
+        );
+        for other in [r#""requesting""#, "null"] {
+            let evs = stream_events(&format!(r#"{{"type":"system","subtype":"status","status":{other}}}"#));
+            assert!(!evs.contains(&SessionEvent::ContextCompacting), "{other}: {evs:?}");
+        }
+        assert!(matches!(
+            stream_events(
+                r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":167432}}"#
+            )
+            .as_slice(),
+            [SessionEvent::ContextCompacted {
+                manual: false,
+                pre_tokens: Some(167_432),
+                ..
+            }]
+        ));
     }
 
     #[test]

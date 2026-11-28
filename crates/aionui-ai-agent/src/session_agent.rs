@@ -2709,6 +2709,9 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
                 SessionEvent::ToolOutputDelta { .. } => "ToolOutputDelta",
                 SessionEvent::TurnDiffUpdated { .. } => "TurnDiffUpdated",
                 SessionEvent::Provisioning { .. } => "Provisioning",
+                SessionEvent::ContextCompacted { .. } => "ContextCompacted",
+                SessionEvent::ContextCompacting => "ContextCompacting",
+                SessionEvent::ContextMeasured { .. } => "ContextMeasured",
                 _ => "Other",
             };
             s
@@ -2973,13 +2976,23 @@ fn spawn_event_pump(
                 continue;
             }
             let current_context = env.turn_gen >= last_seen_turn_gen;
-            if let SessionEvent::ContextCompacted { id, manual, .. } = &env.event {
+            if let SessionEvent::ContextCompacted {
+                id, manual, pre_tokens, ..
+            } = &env.event
+            {
                 if !current_context || id.as_ref().is_some_and(|id| Some(id) == last_compaction_id.as_ref()) {
                     continue;
                 }
                 last_compaction_id.clone_from(id);
                 if *manual {
                     confirmed_compaction = Some(env.turn_gen);
+                } else if requested_compaction != Some(env.turn_gen) {
+                    // An automatic compaction rewrites the context mid-turn without a
+                    // word from the agent, so the conversation says it happened. One
+                    // the user asked for is reported when its turn ends instead.
+                    let _ = runtime
+                        .tx
+                        .send(AgentStreamEvent::Tips(auto_compaction_tip(*pre_tokens)));
                 }
             }
             runtime.touch();
@@ -3513,7 +3526,13 @@ fn spawn_event_pump(
             // AcpSessionSyncService (which this direct-CLI path bypasses). Best-effort:
             // a repo error is warn-logged, never fatal to the stream.
             if let Some(repo) = session_repo.as_ref()
-                && (current_context || !matches!(&env.event, SessionEvent::UsageDelta { report_id: Some(_), .. }))
+                && (current_context
+                    || !matches!(
+                        &env.event,
+                        SessionEvent::UsageDelta { report_id: Some(_), .. }
+                            | SessionEvent::ContextMeasured { .. }
+                            | SessionEvent::ContextCompacting
+                    ))
                 && let Some(reading) = persist_side_effects(repo.as_ref(), &user_id, &conversation_id, &env.event).await
                 && let Some(bus) = broadcaster.as_ref()
             {
@@ -3749,7 +3768,10 @@ async fn persist_side_effects(
     }
     if matches!(
         event,
-        SessionEvent::ContextCompacted { .. } | SessionEvent::ConfigChanged { model: Some(_), .. }
+        SessionEvent::ContextCompacted { .. }
+            | SessionEvent::ContextCompacting
+            | SessionEvent::ContextMeasured { .. }
+            | SessionEvent::ConfigChanged { model: Some(_), .. }
     ) || informative_usage(event).is_some()
     {
         return persist_context_usage(repo, user_id, conversation_id, event).await;
@@ -3803,6 +3825,44 @@ fn informative_usage(event: &SessionEvent) -> Option<&SessionEvent> {
             None
         }
         _ => None,
+    }
+}
+
+/// The note an automatic compaction leaves in the conversation, with how large
+/// the context had grown when the backend says.
+fn auto_compaction_tip(pre_tokens: Option<u64>) -> TipsEventData {
+    let (code, content, params) = match pre_tokens.filter(|tokens| *tokens > 0) {
+        Some(tokens) => {
+            let before = token_count_label(tokens);
+            (
+                "CONTEXT_AUTO_COMPACTED_FROM",
+                format!("Context was compacted automatically (it had reached {before} tokens)."),
+                Some(serde_json::json!({ "before": before })),
+            )
+        }
+        None => (
+            "CONTEXT_AUTO_COMPACTED",
+            "Context was compacted automatically.".to_owned(),
+            None,
+        ),
+    };
+    TipsEventData {
+        content,
+        tip_type: TipType::Info,
+        code: Some(code.into()),
+        params,
+        supersedes_key: None,
+    }
+}
+
+/// `167k`, `1.2M`: a token count as people read it.
+fn token_count_label(tokens: u64) -> String {
+    if tokens >= 999_500 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -3890,6 +3950,20 @@ async fn persist_context_usage(
     };
     let context_state = match event {
         SessionEvent::ContextCompacted { .. } => Some("compacted"),
+        SessionEvent::ContextCompacting => Some("compacting"),
+        // A call inside the turn. Same bound as a terminal report: a figure past
+        // the known window is not an occupancy.
+        SessionEvent::ContextMeasured { tokens } => {
+            let fits = usage
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .is_none_or(|size| size == 0 || *tokens <= size);
+            if !fits {
+                return None;
+            }
+            usage.insert("used".into(), serde_json::json!(tokens));
+            Some("ready")
+        }
         SessionEvent::ConfigChanged { .. } if usage.contains_key("context_revision") => {
             usage.remove("size");
             Some("pending")
@@ -6489,6 +6563,7 @@ mod persist_tests {
             id: None,
             manual: true,
             epoch: 1,
+            pre_tokens: None,
         };
         let snapshot = persist_side_effects(repo.as_ref(), "user-1", "conv-1", &event)
             .await
@@ -6524,6 +6599,74 @@ mod persist_tests {
             assert_eq!(frame["_meta"]["input_tokens"], 19_612_778);
             assert!(frame.get("used").is_none());
         }
+    }
+
+    /// Inside a turn each call's reading ends "compacting" / "compacted" at
+    /// once; a figure past the known window is no occupancy and changes nothing.
+    #[tokio::test]
+    async fn live_readings_follow_a_compaction_inside_the_turn() {
+        let (repo, _db) = seeded_repo().await;
+        persist_side_effects(
+            repo.as_ref(),
+            "user-1",
+            "conv-1",
+            &usage(150_000, None, Some(1_000_000)),
+        )
+        .await;
+        let compacting = persist_side_effects(repo.as_ref(), "user-1", "conv-1", &SessionEvent::ContextCompacting)
+            .await
+            .unwrap();
+        assert_eq!(
+            compacting,
+            serde_json::json!({ "context_state": "compacting", "context_revision": 1, "size": 1_000_000 })
+        );
+        let compacted = SessionEvent::ContextCompacted {
+            id: None,
+            manual: false,
+            epoch: 1,
+            pre_tokens: Some(167_432),
+        };
+        let snapshot = persist_side_effects(repo.as_ref(), "user-1", "conv-1", &compacted)
+            .await
+            .unwrap();
+        assert_eq!(snapshot["context_state"], "compacted");
+        let measured = SessionEvent::ContextMeasured { tokens: 31_204 };
+        let snapshot = persist_side_effects(repo.as_ref(), "user-1", "conv-1", &measured)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot,
+            serde_json::json!({
+                "context_state": "ready", "context_revision": 3, "size": 1_000_000, "used": 31_204,
+            })
+        );
+        assert_eq!(stored_usage(repo.as_ref()).await["used"], 31_204);
+        assert!(
+            translate_event(measured, "conv-1", false).is_empty(),
+            "a live reading carries no billing frame"
+        );
+        let past_window = SessionEvent::ContextMeasured { tokens: 1_200_000 };
+        assert!(
+            persist_side_effects(repo.as_ref(), "user-1", "conv-1", &past_window)
+                .await
+                .is_none()
+        );
+        assert_eq!(stored_usage(repo.as_ref()).await["context_revision"], 3);
+    }
+
+    #[test]
+    fn auto_compaction_tip_names_how_full_the_context_was() {
+        let tip = auto_compaction_tip(Some(167_432));
+        assert_eq!(tip.code.as_deref(), Some("CONTEXT_AUTO_COMPACTED_FROM"));
+        assert_eq!(tip.params, Some(serde_json::json!({ "before": "167k" })));
+        assert_eq!(
+            auto_compaction_tip(None).code.as_deref(),
+            Some("CONTEXT_AUTO_COMPACTED")
+        );
+        assert_eq!(auto_compaction_tip(Some(0)).params, None);
+        assert_eq!(token_count_label(999), "999");
+        assert_eq!(token_count_label(999_600), "1.0M");
+        assert_eq!(token_count_label(1_234_567), "1.2M");
     }
 
     #[tokio::test]
@@ -7832,23 +7975,29 @@ mod pump_tests {
     #[tokio::test]
     async fn compact_reports_only_confirmed_manual_completion_before_finish() {
         use aionui_session::TurnOutcome;
+        // An automatic compaction nobody asked for is announced as it happens.
         for (requested, boundary, outcome, expected) in [
-            (true, Some(true), TurnOutcome::EndTurn, Some("CONTEXT_COMPACTED")),
-            (true, None, TurnOutcome::EndTurn, Some("CONTEXT_COMPACT_UNCONFIRMED")),
+            (true, Some(true), TurnOutcome::EndTurn, &["CONTEXT_COMPACTED"][..]),
+            (true, None, TurnOutcome::EndTurn, &["CONTEXT_COMPACT_UNCONFIRMED"][..]),
             (
                 true,
                 Some(false),
                 TurnOutcome::EndTurn,
-                Some("CONTEXT_COMPACT_UNCONFIRMED"),
+                &["CONTEXT_COMPACT_UNCONFIRMED"][..],
             ),
-            (false, Some(false), TurnOutcome::EndTurn, Some("ACP_EMPTY_TURN")),
+            (
+                false,
+                Some(false),
+                TurnOutcome::EndTurn,
+                &["CONTEXT_AUTO_COMPACTED", "ACP_EMPTY_TURN"][..],
+            ),
             (
                 true,
                 None,
                 TurnOutcome::Cancelled {
                     reason: aionui_session::CancelReason::UserCancel,
                 },
-                None,
+                &[][..],
             ),
         ] {
             let mut script = vec![env(SessionEvent::TurnStarted { epoch: 1 })];
@@ -7860,6 +8009,7 @@ mod pump_tests {
                     id: None,
                     manual,
                     epoch: 1,
+                    pre_tokens: None,
                 }));
             }
             script.push(env(SessionEvent::TurnResult {
@@ -7885,7 +8035,7 @@ mod pump_tests {
                     tip.code.as_deref()
                 })
                 .collect();
-            assert_eq!(tips, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(tips, expected);
         }
     }
 

@@ -150,7 +150,19 @@ pub enum SessionEvent {
         id: Option<String>,
         manual: bool,
         epoch: u64,
+        /// Tokens in the context just before it was rewritten, when the backend
+        /// says (claude `compact_metadata.pre_tokens`).
+        #[serde(default)]
+        pre_tokens: Option<u64>,
     },
+    /// The backend started rewriting the primary context (claude
+    /// `system/status` `compacting`). `ContextCompacted` or the next reading
+    /// ends it. Reducer no-op.
+    ContextCompacting,
+    /// The main agent's latest model call inside a turn: `tokens` now occupy
+    /// its context. A live reading only; the turn's terminal `UsageDelta`
+    /// still carries the billed counters. Reducer no-op.
+    ContextMeasured { tokens: u64 },
     /// Terminal result. Routing is by `is_error` (C7/R10), NEVER by subtype
     /// (measured: error turns still carry subtype="success").
     TurnResult {
@@ -986,6 +998,8 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | PromptAccepted { .. }
         | UsageDelta { .. }
         | ContextCompacted { .. }
+        | ContextCompacting
+        | ContextMeasured { .. }
         | Provisioning { .. }
         | Rewound { .. }
         | ConfigChanged { .. }
@@ -1034,6 +1048,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             CheckpointList { .. } => PersistTier::Ephemeral,                     // query response, not history
             CatalogUpdated { .. } => PersistTier::Ephemeral, // async catalog discovery, re-discovered on open (not history)
             ContextCompacted { .. } => PersistTier::Ephemeral, // the usage snapshot carries invalidation
+            ContextCompacting | ContextMeasured { .. } => PersistTier::Ephemeral, // so do live readings
             SessionInfo { .. } => PersistTier::Ephemeral, // on-demand query snapshot, re-queryable (not history)
             SessionTitle { .. } => PersistTier::Ephemeral, // applied to conversations.name by the conversation layer, not history
             SubagentDetail { .. } => PersistTier::Ephemeral, // transient per-agent progress (roster fill, re-derivable)

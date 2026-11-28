@@ -1861,6 +1861,8 @@ async fn reader_task(
                     SessionEvent::TurnResult { .. }
                         | SessionEvent::UsageDelta { .. }
                         | SessionEvent::ContextCompacted { .. }
+                        | SessionEvent::ContextCompacting
+                        | SessionEvent::ContextMeasured { .. }
                 );
                 let env_gen = if follows_wire_turn && turn_open_epoch != 0 {
                     turn_open_epoch
