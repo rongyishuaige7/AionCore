@@ -11,6 +11,7 @@ use std::iter::once;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aionui_ai_agent::IWorkerTaskManager;
 use aionui_ai_agent::title::{SUMMARY_TIMEOUT, TitleGenerator};
 use aionui_api_types::{RolePhrase, RolePhrasesResponse};
 use aionui_common::now_ms;
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::role_retrospective::extract_json_object;
-use crate::role_thread::{Line, Speaker};
+use crate::role_thread::{Line, RoleThreadMark, Speaker};
 use crate::service::{ConversationRolePort, ConversationService};
 
 /// Longest message (in characters) that can be one wording of a phrase.
@@ -31,6 +32,24 @@ const MAX_MESSAGES: usize = 300;
 const MAX_PHRASES: usize = 12;
 /// A request sent fewer times than this is not a habit yet.
 const MIN_USES: u32 = 2;
+/// Fewest letters (punctuation and spacing aside) a phrase needs: anything
+/// shorter is a reply ("可以", "你看看"), not a request.
+const MIN_PHRASE_CHARS: usize = 4;
+/// Words that, with one letter or digit after them, pick among options the role offered.
+const OPTION_PICKS: [&str; 4] = ["方案", "选项", "option", "plan"];
+const HOUR_MS: i64 = 60 * 60 * 1_000;
+/// A send counts half as much for every fortnight it is older.
+const HEAT_HALF_LIFE_MS: i64 = 14 * 24 * HOUR_MS;
+/// A request not made for this long is no longer kept as a phrase.
+const FADE_AFTER_MS: i64 = 30 * 24 * HOUR_MS;
+/// The user had sent the thread nothing for this long: the next message opens a talk.
+const OPENING_GAP_MS: i64 = 3 * HOUR_MS;
+/// New short messages since the last draw that bring the next one forward.
+const EARLY_SENDS: usize = 5;
+/// How long the user is quiet before an early draw.
+const EARLY_QUIET_MS: i64 = 10 * 60 * 1_000;
+/// Draws stay at least this far apart, early or not.
+const EARLY_GAP_MS: i64 = HOUR_MS;
 const END_MARKER: &str = "[end]";
 /// Wrappers the input box adds around what the user typed.
 const RELAYED_MARKER: &str = "[[AION_SESSION_MESSAGE]]";
@@ -63,6 +82,10 @@ pub(crate) struct SentMessage {
     pub text: String,
     pub count: u32,
     pub last_at: i64,
+    /// When each send went out, oldest first.
+    pub sends: Vec<i64>,
+    /// How many of the sends opened a talk (see [`OPENING_GAP_MS`]).
+    pub openers: u32,
 }
 
 /// The words the user typed in a stored message, without the files it
@@ -95,12 +118,21 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
-/// The user's messages in `lines` that could be sent again as is, one per
-/// wording, the most recently sent first and at most [`MAX_MESSAGES`].
+/// The user's messages in `lines` (oldest first) that could be sent again as
+/// is, one per wording, the most recently sent first and at most
+/// [`MAX_MESSAGES`]. Every message the user wrote, long ones too, counts
+/// toward telling whether the next one opened a talk.
 fn sent_messages(lines: &[Line]) -> Vec<SentMessage> {
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut messages: Vec<SentMessage> = Vec::new();
+    let mut previous_at: Option<i64> = None;
     for line in lines.iter().filter(|line| line.speaker == Speaker::User) {
+        if line.text.contains(RELAYED_MARKER) {
+            continue;
+        }
+        let at = line.mark.created_at;
+        let opener = previous_at.is_none_or(|previous| at.saturating_sub(previous) >= OPENING_GAP_MS);
+        previous_at = Some(at);
         let Some(words) = typed_words(&line.text) else {
             continue;
         };
@@ -108,29 +140,60 @@ fn sent_messages(lines: &[Line]) -> Vec<SentMessage> {
         if key.is_empty() {
             continue;
         }
-        let at = line.mark.created_at;
-        match index_of.get(&key) {
-            Some(&index) => {
-                let message = &mut messages[index];
-                message.count += 1;
-                if at >= message.last_at {
-                    message.last_at = at;
-                    words.clone_into(&mut message.text);
-                }
-            }
-            None => {
-                index_of.insert(key, messages.len());
-                messages.push(SentMessage {
-                    text: words.to_owned(),
-                    count: 1,
-                    last_at: at,
-                });
-            }
+        let index = *index_of.entry(key).or_insert_with(|| {
+            messages.push(SentMessage {
+                text: words.to_owned(),
+                count: 0,
+                last_at: at,
+                sends: Vec::new(),
+                openers: 0,
+            });
+            messages.len() - 1
+        });
+        let message = &mut messages[index];
+        message.count += 1;
+        message.sends.push(at);
+        message.openers += u32::from(opener);
+        if at >= message.last_at {
+            message.last_at = at;
+            words.clone_into(&mut message.text);
         }
     }
     messages.sort_by(|a, b| b.last_at.cmp(&a.last_at));
     messages.truncate(MAX_MESSAGES);
     messages
+}
+
+/// Whether `text` can be a phrase: long enough to be a request, and not a
+/// pick among options the role offered (`方案 a`, `option 2`).
+fn learnable(text: &str) -> bool {
+    let core: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    core.chars().count() >= MIN_PHRASE_CHARS
+        && !OPTION_PICKS
+            .iter()
+            .any(|pick| core.strip_prefix(pick).is_some_and(|rest| rest.chars().count() == 1))
+}
+
+/// How much a send `age_ms` old still weighs (see [`HEAT_HALF_LIFE_MS`]).
+fn decay(age_ms: i64) -> f64 {
+    0.5_f64.powf(age_ms.max(0) as f64 / HEAT_HALF_LIFE_MS as f64)
+}
+
+/// What `sends` weigh together at `at`, to three decimals.
+fn heat_at(sends: &[i64], at: i64) -> f64 {
+    let heat: f64 = sends.iter().map(|&sent| decay(at.saturating_sub(sent))).sum();
+    (heat * 1_000.0).round() / 1_000.0
+}
+
+/// Whether a draw is worth making before the daily pass: the user has sent
+/// [`EARLY_SENDS`] short messages the last draw did not count, has been quiet
+/// for [`EARLY_QUIET_MS`], and the last draw (`updated_at`) is an hour old.
+fn phrases_due_early(updated_at: i64, now: i64, quiet_for: i64, new_sends: usize) -> bool {
+    new_sends >= EARLY_SENDS && quiet_for >= EARLY_QUIET_MS && now.saturating_sub(updated_at) >= EARLY_GAP_MS
 }
 
 /// Whether the phrases need drawing again from the thread `thread_id`: the
@@ -229,10 +292,12 @@ fn continued_id(
         .map(|(phrase, _)| phrase.id.clone())
 }
 
-/// The phrases the model's `groups` make of `messages`. A group's count and
-/// wordings come from the messages it names, each message counting toward
-/// one group only; a group sent fewer than [`MIN_USES`] times, or whose text
-/// is empty or longer than a phrase, is dropped. The most used come first.
+/// The phrases the model's `groups` make of `messages`. A group's count,
+/// weight and wordings come from the messages it names, each message counting
+/// toward one group only. A group is dropped when sent fewer than
+/// [`MIN_USES`] times, not sent for [`FADE_AFTER_MS`], or when its text is
+/// empty, longer than a phrase, or too slight to be one (see [`learnable`]).
+/// The ones weighing most now come first.
 fn assemble_phrases(
     groups: Vec<ParsedPhrase>,
     messages: &[SentMessage],
@@ -244,7 +309,7 @@ fn assemble_phrases(
     let mut phrases = Vec::new();
     for (position, group) in groups.into_iter().enumerate() {
         let text = group.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() || text.chars().count() > PHRASE_MAX_CHARS {
+        if text.chars().count() > PHRASE_MAX_CHARS || !learnable(&text) {
             continue;
         }
         let mut members: Vec<&SentMessage> = Vec::new();
@@ -258,12 +323,16 @@ fn assemble_phrases(
             }
         }
         let count: u32 = members.iter().map(|message| message.count).sum();
-        if count < MIN_USES {
+        let last_at = members.iter().map(|message| message.last_at).max().unwrap_or(0);
+        if count < MIN_USES || now.saturating_sub(last_at) > FADE_AFTER_MS {
             continue;
         }
         members.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_at.cmp(&a.last_at)));
         let variants: Vec<String> = members.iter().map(|message| message.text.clone()).collect();
-        let last_at = members.iter().map(|message| message.last_at).max().unwrap_or(0);
+        let sends: Vec<i64> = members
+            .iter()
+            .flat_map(|message| message.sends.iter().copied())
+            .collect();
         let id = continued_id(&group.id, &text, &variants, existing, &taken)
             .unwrap_or_else(|| format!("ph-{now:x}-{position}"));
         taken.insert(id.clone());
@@ -273,9 +342,17 @@ fn assemble_phrases(
             variants,
             count,
             last_at,
+            heat: heat_at(&sends, last_at),
+            openers: members.iter().map(|message| message.openers).sum(),
         });
     }
-    phrases.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_at.cmp(&a.last_at)));
+    let weight_now = |phrase: &RolePhrase| phrase.heat * decay(now.saturating_sub(phrase.last_at));
+    phrases.sort_by(|a, b| {
+        weight_now(b)
+            .total_cmp(&weight_now(a))
+            .then(b.count.cmp(&a.count))
+            .then(b.last_at.cmp(&a.last_at))
+    });
     phrases.truncate(MAX_PHRASES);
     phrases
 }
@@ -342,6 +419,60 @@ impl ConversationService {
         );
         Ok(true)
     }
+
+    /// Draw the role's quick phrases ahead of its daily pass once they are
+    /// due early (see [`phrases_due_early`]), `quiet_for` being how long the
+    /// user has sent nothing anywhere. Only a thread whose runtime is up is
+    /// drawn, on its isolated summarizer: nothing is woken for it. `Ok(true)`
+    /// when the phrases were drawn again.
+    pub async fn draw_role_phrases_early(
+        &self,
+        user_id: &str,
+        assistant_id: &str,
+        thread_id: &str,
+        quiet_for: i64,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+    ) -> Result<bool, String> {
+        let Some(port) = self.role_port() else {
+            return Ok(false);
+        };
+        let now = now_ms();
+        if quiet_for < EARLY_QUIET_MS {
+            return Ok(false);
+        }
+        let existing = port.role_phrases(assistant_id).await.unwrap_or_default();
+        if now.saturating_sub(existing.updated_at) < EARLY_GAP_MS {
+            return Ok(false);
+        }
+        // Only what came after the last draw needs reading to count what it missed.
+        let counted_through =
+            (existing.conversation_id == thread_id && existing.through_at > 0).then(|| RoleThreadMark {
+                created_at: existing.through_at,
+                id: String::new(),
+            });
+        let lines = self
+            .thread_lines(user_id, thread_id, counted_through.as_ref())
+            .await
+            .map_err(|error| format!("phrases: {error}"))?;
+        let since = counted_through.as_ref().map_or(i64::MIN, |mark| mark.created_at);
+        let new_sends = lines
+            .iter()
+            .filter(|line| line.speaker == Speaker::User && line.mark.created_at > since)
+            .filter(|line| typed_words(&line.text).is_some())
+            .count();
+        if !phrases_due_early(existing.updated_at, now, quiet_for, new_sends) {
+            return Ok(false);
+        }
+        let Some(live) = task_manager.get_task(thread_id) else {
+            return Ok(false);
+        };
+        let Some(generator) = live.summarizer().await else {
+            return Ok(false);
+        };
+        let _pass = crate::lock_role_pass(assistant_id).await;
+        self.refresh_role_phrases(&port, user_id, assistant_id, thread_id, generator.as_ref())
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -365,8 +496,12 @@ mod tests {
             text: text.to_owned(),
             count,
             last_at,
+            sends: vec![last_at; count as usize],
+            openers: 0,
         }
     }
+
+    const DAY_MS: i64 = 24 * HOUR_MS;
 
     fn group(id: &str, text: &str, members: &[usize]) -> ParsedPhrase {
         ParsedPhrase {
@@ -383,6 +518,7 @@ mod tests {
             variants: variants.iter().map(|v| (*v).to_owned()).collect(),
             count: 2,
             last_at: 1,
+            ..RolePhrase::default()
         }
     }
 
@@ -414,8 +550,79 @@ mod tests {
         ];
         assert_eq!(
             sent_messages(&lines),
-            vec![sent("是不是ip又被墙了。", 2, 6), sent("看看当前网络怎么了？", 2, 3),]
+            vec![
+                SentMessage {
+                    sends: vec![5, 6],
+                    ..sent("是不是ip又被墙了。", 2, 6)
+                },
+                SentMessage {
+                    sends: vec![1, 3],
+                    openers: 1,
+                    ..sent("看看当前网络怎么了？", 2, 3)
+                },
+            ]
         );
+    }
+
+    #[test]
+    fn a_message_after_three_quiet_hours_opens_a_talk() {
+        let lines = vec![
+            line(Speaker::User, 0, "最近情况如何"),
+            line(Speaker::Assistant, HOUR_MS / 2, "一切正常"),
+            line(Speaker::User, HOUR_MS, "推进下一步"),
+            line(Speaker::User, 5 * HOUR_MS, "一段\n很长的说明"),
+            // Two hours after the long one: the talk was still going.
+            line(Speaker::User, 7 * HOUR_MS, "推进下一步"),
+            line(Speaker::User, 11 * HOUR_MS, "最近情况如何"),
+        ];
+        let openers: HashMap<String, (u32, u32)> = sent_messages(&lines)
+            .into_iter()
+            .map(|message| (message.text, (message.openers, message.count)))
+            .collect();
+        assert_eq!(openers["最近情况如何"], (2, 2));
+        assert_eq!(openers["推进下一步"], (0, 2));
+    }
+
+    #[test]
+    fn replies_and_picks_among_options_are_not_phrases() {
+        for slight in ["你看看", "可以。", "方案 a", "Option 2", "选项三", "b"] {
+            assert!(!learnable(slight), "{slight}");
+        }
+        for request in ["看看日志", "推进下一步", "是否有真实访客", "plan the next step"] {
+            assert!(learnable(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn this_fortnight_weighs_more_and_a_month_unused_fades() {
+        let now = 100 * DAY_MS;
+        let messages = vec![
+            sent("看看中继节点情况", 4, now - 28 * DAY_MS),
+            sent("家宽 ip 变了吗", 2, now - HOUR_MS),
+            sent("看看旧服务器状态", 9, now - 31 * DAY_MS),
+        ];
+        let groups = vec![
+            group("", "看看中继节点情况", &[1]),
+            group("", "家宽 IP 变了吗", &[2]),
+            group("", "看看旧服务器状态", &[3]),
+        ];
+        let phrases = assemble_phrases(groups, &messages, &[], now);
+        let texts: Vec<&str> = phrases.iter().map(|p| p.text.as_str()).collect();
+        // Four sends four weeks back weigh one now; two this hour weigh two.
+        assert_eq!(texts, vec!["家宽 IP 变了吗", "看看中继节点情况"]);
+        assert_eq!(phrases[1].heat, 4.0);
+        assert_eq!(phrases[1].count, 4);
+    }
+
+    #[test]
+    fn a_draw_comes_early_after_five_new_messages_and_ten_quiet_minutes() {
+        let now = 10 * DAY_MS;
+        let quiet = EARLY_QUIET_MS;
+        assert!(phrases_due_early(0, now, quiet, 5));
+        assert!(!phrases_due_early(0, now, quiet, 4));
+        assert!(!phrases_due_early(0, now, quiet - 1, 5));
+        assert!(!phrases_due_early(now - HOUR_MS + 1, now, quiet, 9));
+        assert!(phrases_due_early(now - HOUR_MS, now, quiet, 9));
     }
 
     #[test]
@@ -495,11 +702,11 @@ mod tests {
 
     #[test]
     fn at_most_a_dozen_phrases_are_kept_most_used_first() {
-        let messages: Vec<SentMessage> = (0..20).map(|i| sent(&format!("请求{i}"), 2 + i, 100)).collect();
-        let groups: Vec<ParsedPhrase> = (0..20).map(|i| group("", &format!("请求{i}"), &[i + 1])).collect();
+        let messages: Vec<SentMessage> = (0..20).map(|i| sent(&format!("看看请求{i}"), 2 + i, 100)).collect();
+        let groups: Vec<ParsedPhrase> = (0..20).map(|i| group("", &format!("看看请求{i}"), &[i + 1])).collect();
         let phrases = assemble_phrases(groups, &messages, &[], 1);
         assert_eq!(phrases.len(), MAX_PHRASES);
-        assert_eq!(phrases[0].text, "请求19");
+        assert_eq!(phrases[0].text, "看看请求19");
         assert!(phrases.windows(2).all(|pair| pair[0].count >= pair[1].count));
     }
 

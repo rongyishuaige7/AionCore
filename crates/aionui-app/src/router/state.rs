@@ -263,6 +263,7 @@ pub async fn build_module_states(
     cron.cron_service.init().await;
     cron.cron_service.spawn_sleep_watch();
     spawn_role_dreamer_loop(role_governance.clone());
+    spawn_role_phrase_loop(role_governance.clone());
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: cron state initialized"
@@ -1626,6 +1627,53 @@ fn spawn_role_dreamer_loop(adapter: Arc<RoleGovernanceAdapter>) {
                 }
                 if let Err(error) = adapter.run_dreamer_pass("system_default_user", &role.id, false).await {
                     tracing::warn!(role_id = %role.id, error = %error, "role dreamer: background pass failed");
+                }
+            }
+        }
+    });
+}
+
+/// Keep a role's quick phrases up with the user between its daily passes:
+/// every ten minutes, a role whose thread has piled up new short messages
+/// while the user is quiet gets them drawn again (see
+/// [`aionui_conversation::ConversationService::draw_role_phrases_early`]).
+/// A draw that failed waits an hour before the next try.
+fn spawn_role_phrase_loop(adapter: Arc<RoleGovernanceAdapter>) {
+    const FAILED_RETRY_MS: i64 = 60 * 60 * 1_000;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10 * 60));
+        // Skip the immediate startup tick so boot stays instant.
+        interval.tick().await;
+        let mut failed_at: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        loop {
+            interval.tick().await;
+            let Ok(roles) = adapter.roles.list().await else {
+                continue;
+            };
+            for role in roles {
+                let Some(thread_id) = role.thread_conversation_id.as_deref() else {
+                    continue;
+                };
+                let now = aionui_common::now_ms();
+                if failed_at
+                    .get(&role.id)
+                    .is_some_and(|at| now.saturating_sub(*at) < FAILED_RETRY_MS)
+                {
+                    continue;
+                }
+                let drawn = adapter
+                    .conversation
+                    .draw_role_phrases_early(
+                        "system_default_user",
+                        &role.id,
+                        thread_id,
+                        aionui_common::user_quiet_for(now),
+                        &adapter.task_manager,
+                    )
+                    .await;
+                if let Err(error) = drawn {
+                    tracing::warn!(role_id = %role.id, error = %error, "role phrases: early draw failed");
+                    failed_at.insert(role.id.clone(), now);
                 }
             }
         }

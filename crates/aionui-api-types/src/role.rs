@@ -829,7 +829,7 @@ pub struct RoleDreamerStatus {
 
 /// One request the user keeps making of a role, as a quick phrase: what the
 /// phrase sends, and the wordings the user actually typed for it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RolePhrase {
     /// Stable across upkeep passes while the request stays the same.
     pub id: String,
@@ -844,10 +844,18 @@ pub struct RolePhrase {
     /// When the user last sent one (ms).
     #[serde(default)]
     pub last_at: TimestampMs,
+    /// The sends weighed by age as of `last_at`, each counting half as much
+    /// for every fortnight it is older; 0 from an upkeep that did not weigh them.
+    #[serde(default)]
+    pub heat: f64,
+    /// How many of the sends opened a talk: the user had sent the role
+    /// nothing for three hours before.
+    #[serde(default)]
+    pub openers: u32,
 }
 
 /// A role's quick phrases, as its upkeep last drew them from the role's thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RolePhrasesResponse {
     /// Most used first.
     #[serde(default)]

@@ -196,6 +196,8 @@ async fn the_quick_phrases_the_upkeep_drew_are_read_over_http() {
                     variants: vec!["看看当前网络怎么了".to_owned(), "沙箱网络正常吗".to_owned()],
                     count: 7,
                     last_at: 90,
+                    heat: 6.5,
+                    openers: 3,
                 }],
                 updated_at: 100,
                 conversation_id: "thread-1".to_owned(),
