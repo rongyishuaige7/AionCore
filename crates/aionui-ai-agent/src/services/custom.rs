@@ -175,7 +175,7 @@ impl AgentService {
             name_i18n: None,
             description: advanced.description.as_deref(),
             description_i18n: None,
-            backend: None,
+            backend: launcher_backend(&req.command),
             agent_type: "acp",
             agent_source: "custom",
             agent_source_info: Some(&source_info_json),
@@ -258,4 +258,60 @@ async fn probe_or_reject(req: &CustomAgentUpsertRequest) -> Result<(), AgentErro
 
 fn first_token(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or(s)
+}
+
+/// Engines a custom agent is recognised by from its launcher's file name:
+/// `(name, backend)`. A launcher named after the engine, or after it plus a
+/// `-suffix` (`dsh-acp`, `dsh-acp-guarded`), files the agent under that
+/// backend, so it wears the engine's color, racks with it and has its usage
+/// counted with it. Saving the agent again keeps the backend, since it is
+/// derived from the command rather than set once by hand.
+const LAUNCHER_ENGINES: &[(&str, &str)] = &[("dsh", "dsh")];
+
+/// The backend `command`'s launcher stands for, or `None` for an engine the
+/// list above does not know (such an agent only reports the protocol).
+fn launcher_backend(command: &str) -> Option<&'static str> {
+    let launcher = std::path::Path::new(first_token(command.trim()))
+        .file_stem()?
+        .to_str()?
+        .to_ascii_lowercase();
+    LAUNCHER_ENGINES
+        .iter()
+        .find(|(engine, _)| {
+            launcher
+                .strip_prefix(engine)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .map(|(_, backend)| *backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launcher_backend;
+
+    #[test]
+    fn a_dsh_launcher_and_its_wrappers_are_filed_under_dsh() {
+        for command in [
+            "dsh",
+            "/Users/me/.local/bin/dsh-acp",
+            "/Users/me/.local/bin/dsh-acp-guarded",
+            "  /opt/bin/DSH-acp --profile acp  ",
+            "dsh.exe",
+        ] {
+            assert_eq!(launcher_backend(command), Some("dsh"), "{command}");
+        }
+    }
+
+    #[test]
+    fn other_launchers_report_no_backend() {
+        for command in [
+            "/usr/local/bin/dshell",
+            "/opt/bin/my-dsh-acp",
+            "npx some-agent",
+            "",
+            "   ",
+        ] {
+            assert_eq!(launcher_backend(command), None, "{command}");
+        }
+    }
 }
