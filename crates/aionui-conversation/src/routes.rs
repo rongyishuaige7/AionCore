@@ -106,6 +106,12 @@ impl From<ConversationError> for ApiError {
                     "port": 18789
                 })),
             ),
+            ConversationError::AgentCannotStartInFolder { detail } => ApiError::coded(
+                StatusCode::BAD_GATEWAY,
+                "AGENT_CANNOT_START_IN_FOLDER",
+                "The agent could not start in the target folder",
+                Some(serde_json::json!({ "detail": detail })),
+            ),
             ConversationError::Acp(_) => ApiError::BadGateway("Agent protocol error".into()),
         }
     }

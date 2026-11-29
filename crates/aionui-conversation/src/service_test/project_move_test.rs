@@ -1,16 +1,19 @@
 use super::*;
 use aionui_api_types::MoveConversationToProjectRequest;
-use aionui_db::{SqliteAcpSessionRepository, SqliteConversationRepository, SqliteProjectStore};
+use aionui_db::{CreateAcpSessionParams, SqliteAcpSessionRepository, SqliteConversationRepository, SqliteProjectStore};
 use aionui_project::{ProjectService, canonical};
 use std::{future::Future, pin::Pin};
 
 struct MoveManager {
     inner: MockTaskManager,
     fail: AtomicBool,
+    /// Refuse to resume a session, as an agent that keeps sessions per folder does.
+    refuse_resume: AtomicBool,
     hold: AtomicBool,
     started: Notify,
     release: Notify,
     built_workspaces: Mutex<Vec<String>>,
+    built_anchors: Mutex<Vec<Option<String>>>,
 }
 
 impl MoveManager {
@@ -18,10 +21,12 @@ impl MoveManager {
         Self {
             inner: MockTaskManager::new(),
             fail: AtomicBool::new(false),
+            refuse_resume: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             started: Notify::new(),
             release: Notify::new(),
             built_workspaces: Mutex::new(Vec::new()),
+            built_anchors: Mutex::new(Vec::new()),
         }
     }
 }
@@ -39,6 +44,16 @@ impl IWorkerTaskManager for MoveManager {
         self.started.notify_one();
         if self.hold.load(Ordering::SeqCst) {
             self.release.notified().await;
+        }
+        let anchor = match &options.context.kind {
+            AgentSessionKind::Acp(ctx) => ctx.session_id.clone(),
+            _ => None,
+        };
+        self.built_anchors.lock().unwrap().push(anchor.clone());
+        if anchor.is_some() && self.refuse_resume.load(Ordering::SeqCst) {
+            return Err(AgentError::Acp(AcpError::InvalidParams {
+                message: "session cwd does not match".into(),
+            }));
         }
         if self.fail.load(Ordering::SeqCst) {
             return Err(AgentError::bad_gateway("test startup failure"));
@@ -72,6 +87,7 @@ impl IWorkerTaskManager for MoveManager {
 struct MoveFixture {
     service: ConversationService,
     repo: Arc<SqliteConversationRepository>,
+    acp: Arc<SqliteAcpSessionRepository>,
     manager: Arc<MoveManager>,
     target: String,
     source: String,
@@ -141,6 +157,7 @@ impl MoveFixture {
         .await
         .unwrap();
         let manager = Arc::new(MoveManager::new());
+        let acp = Arc::new(SqliteAcpSessionRepository::new(db.pool().clone()));
         let service = ConversationService::new(
             source_dir.path().join("app"),
             Arc::new(MockBroadcaster::new()),
@@ -148,12 +165,13 @@ impl MoveFixture {
             manager.clone(),
             repo.clone(),
             Arc::new(StubAgentMetadataRepo),
-            Arc::new(SqliteAcpSessionRepository::new(db.pool().clone())),
+            acp.clone(),
         );
         service.with_project_service(projects);
         Self {
             service,
             repo,
+            acp,
             manager,
             target,
             source,
@@ -171,6 +189,33 @@ impl MoveFixture {
     }
     fn manager(&self) -> Arc<dyn IWorkerTaskManager> {
         self.manager.clone()
+    }
+    /// Give the conversation a backend session to resume.
+    async fn anchor(&self, session_id: &str) {
+        self.acp
+            .create(&CreateAcpSessionParams {
+                user_id: "user_1",
+                conversation_id: "moving",
+                agent_source: "builtin",
+                agent_id: "builtin-claude-test",
+            })
+            .await
+            .unwrap();
+        self.acp
+            .update_session_id_for_user("user_1", "moving", session_id)
+            .await
+            .unwrap();
+    }
+    async fn session_id(&self) -> Option<String> {
+        self.acp
+            .get_for_user("user_1", "moving")
+            .await
+            .unwrap()
+            .and_then(|row| row.session_id)
+    }
+    async fn extra(&self) -> serde_json::Value {
+        let row = self.repo.get("user_1", "moving").await.unwrap().unwrap();
+        serde_json::from_str(&row.extra).unwrap()
     }
 }
 
@@ -220,7 +265,10 @@ async fn failed_startup_keeps_the_original_unbound_workspace_and_releases_the_ga
         .service
         .move_to_project("user_1", "moving", f.request(), &f.manager())
         .await;
-    assert!(matches!(result, Err(ConversationError::BadGateway { .. })));
+    assert!(matches!(
+        result,
+        Err(ConversationError::AgentCannotStartInFolder { .. })
+    ));
     let row = f.repo.get("user_1", "moving").await.unwrap().unwrap();
     assert_eq!(row.project_id, None);
     assert_eq!(
@@ -323,5 +371,138 @@ async fn disconnecting_the_http_request_does_not_abandon_a_move_halfway() {
             .project_id
             .as_deref(),
         Some(f.target.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_session_the_agent_takes_along_stays_the_conversations_own() {
+    let f = MoveFixture::new().await;
+    f.anchor("ses-own").await;
+    f.service
+        .move_to_project("user_1", "moving", f.request(), &f.manager())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.manager.built_anchors.lock().unwrap().as_slice(),
+        [Some("ses-own".to_owned())]
+    );
+    assert_eq!(f.session_id().await.as_deref(), Some("ses-own"));
+    assert!(f.extra().await.get("moved_handoff").is_none());
+    assert!(f.manager.get_task("moving").is_some());
+}
+
+#[tokio::test]
+async fn a_session_the_agent_will_not_take_along_is_left_behind_and_the_next_turn_gets_the_recent_rounds() {
+    let f = MoveFixture::new().await;
+    f.anchor("ses-own").await;
+    f.manager.refuse_resume.store(true, Ordering::SeqCst);
+    let moved = f
+        .service
+        .move_to_project("user_1", "moving", f.request(), &f.manager())
+        .await
+        .unwrap();
+    assert_eq!(moved.project_id.as_deref(), Some(f.target.as_str()));
+    // Tried on its own session, then started fresh in the new folder.
+    assert_eq!(
+        f.manager.built_anchors.lock().unwrap().as_slice(),
+        [Some("ses-own".to_owned()), None]
+    );
+    // Left unanchored and stopped, for the next turn to open a fresh session.
+    assert_eq!(f.session_id().await, None);
+    assert!(f.manager.get_task("moving").is_none());
+    assert_eq!(
+        f.extra().await["moved_handoff"],
+        json!({ "from": f.source, "to": f.destination })
+    );
+
+    let mut row = f.repo.get("user_1", "moving").await.unwrap().unwrap();
+    let content = f
+        .service
+        .with_move_handoff("user_1", &mut row, "next-question", "What next?".into())
+        .await;
+    assert!(content.starts_with("<conversation-handoff>"), "{content}");
+    assert!(content.contains("Remember earlier work"), "{content}");
+    assert!(content.contains(&f.destination), "{content}");
+    assert!(content.ends_with("</conversation-handoff>\n\nWhat next?"), "{content}");
+    assert!(f.extra().await.get("moved_handoff").is_none());
+    let tips = f
+        .repo
+        .list_messages_page(
+            "user_1",
+            "moving",
+            &MessagePageParams {
+                limit: 10,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        tips.items
+            .iter()
+            .any(|m| m.r#type == "tips" && m.content.contains("moved_to_fresh_session"))
+    );
+    // Handed over once.
+    let again = f
+        .service
+        .with_move_handoff("user_1", &mut row, "later", "And then?".into())
+        .await;
+    assert_eq!(again, "And then?");
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_start_in_the_new_folder_at_all_keeps_the_conversation_and_its_session() {
+    let f = MoveFixture::new().await;
+    f.anchor("ses-own").await;
+    f.manager.refuse_resume.store(true, Ordering::SeqCst);
+    f.manager.fail.store(true, Ordering::SeqCst);
+    let result = f
+        .service
+        .move_to_project("user_1", "moving", f.request(), &f.manager())
+        .await;
+    assert!(matches!(
+        result,
+        Err(ConversationError::AgentCannotStartInFolder { .. })
+    ));
+    assert_eq!(f.session_id().await.as_deref(), Some("ses-own"));
+    let extra = f.extra().await;
+    assert_eq!(extra["workspace"], f.source);
+    assert!(extra.get("moved_handoff").is_none());
+    assert!(f.manager.get_task("moving").is_none());
+}
+
+#[test]
+fn a_move_handoff_keeps_the_latest_rounds_and_says_where_the_conversation_went() {
+    use crate::role_thread::{Line, RoleThreadMark, Speaker};
+    let line = |id: &str, speaker, text: &str| Line {
+        mark: RoleThreadMark {
+            created_at: 1,
+            id: id.into(),
+        },
+        speaker,
+        text: text.into(),
+    };
+    assert!(crate::service::project_move::render_move_handoff(&[], false, "/old", "/new").is_none());
+    let lines = [
+        line("1", Speaker::User, "first ask"),
+        line("2", Speaker::Assistant, "first answer"),
+        line("3", Speaker::User, "second ask"),
+        line("4", Speaker::Assistant, "second answer"),
+        line("5", Speaker::User, "third ask"),
+        line("6", Speaker::Assistant, "third answer"),
+    ];
+    let handoff = crate::service::project_move::render_move_handoff(&lines, false, "/old", "/new").unwrap();
+    assert_eq!(handoff.rounds, 2);
+    assert!(handoff.text.contains("from the folder `/old` to `/new`"));
+    let earlier = handoff.text.find("## Earlier in the conversation").unwrap();
+    let latest = handoff.text.find("## The latest exchanges").unwrap();
+    assert!(earlier < handoff.text.find("first ask").unwrap());
+    assert!(latest < handoff.text.find("second ask").unwrap());
+    assert!(!handoff.text.contains("is not shown"));
+    let partial = crate::service::project_move::render_move_handoff(&lines, true, "/old", "/new").unwrap();
+    assert!(
+        partial
+            .text
+            .contains("(The earlier part of the conversation is not shown.)")
     );
 }

@@ -86,6 +86,11 @@ pub enum ConversationError {
     #[error("OpenClaw Gateway is not reachable: {detail}")]
     OpenClawGatewayUnreachable { detail: String },
 
+    /// The agent would not start in the folder a conversation is being moved
+    /// to: it could neither take its session there nor open a fresh one.
+    #[error("The agent could not start in the target folder: {detail}")]
+    AgentCannotStartInFolder { detail: String },
+
     #[error("ACP error")]
     Acp(#[from] AcpError),
 }
@@ -135,6 +140,7 @@ impl ConversationError {
                 AgentError::workspace_path_runtime_unavailable(path.clone())
             }
             Self::OpenClawGatewayUnreachable { detail } => AgentError::bad_gateway(detail.clone()),
+            Self::AgentCannotStartInFolder { detail } => AgentError::bad_gateway(detail.clone()),
             Self::Acp(err) => AgentError::bad_gateway(err.to_string()),
         }
     }
@@ -163,6 +169,7 @@ impl ConversationError {
             Self::WorkspacePathUnavailable { .. } => "WORKSPACE_PATH_UNAVAILABLE",
             Self::WorkspacePathRuntimeUnavailable { .. } => "WORKSPACE_PATH_RUNTIME_UNAVAILABLE",
             Self::OpenClawGatewayUnreachable { .. } => "USER_AGENT_OPENCLAW_GATEWAY_UNREACHABLE",
+            Self::AgentCannotStartInFolder { .. } => "AGENT_CANNOT_START_IN_FOLDER",
         }
     }
 }

@@ -34,7 +34,7 @@ use crate::service::{ConversationRolePort, ConversationService};
 const UPKEEP_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Rounds (a user message and what followed it) kept word for word, never
 /// summarized ahead of time and always handed over verbatim.
-const KEEP_ROUNDS: usize = 2;
+pub(crate) const KEEP_ROUNDS: usize = 2;
 /// Largest stretch summarized in one leaf, in rendered characters.
 const LEAF_CHUNK_CHARS: usize = 36_000;
 /// A stretch shorter than this waits for more before it is summarized.
@@ -43,10 +43,10 @@ const LEAF_MIN_CHARS: usize = 4_000;
 const LEAF_MESSAGE_CHARS: usize = 12_000;
 /// Budgets, in characters, for the three parts of a handoff.
 const HANDOFF_LEAF_CHARS: usize = 16_000;
-const HANDOFF_MIDDLE_CHARS: usize = 8_000;
-const HANDOFF_RECENT_CHARS: usize = 24_000;
+pub(crate) const HANDOFF_MIDDLE_CHARS: usize = 8_000;
+pub(crate) const HANDOFF_RECENT_CHARS: usize = 24_000;
 /// One message is cut to this many characters inside a handoff.
-const HANDOFF_MESSAGE_CHARS: usize = 6_000;
+pub(crate) const HANDOFF_MESSAGE_CHARS: usize = 6_000;
 /// A session used up to this share of its window, or this many tokens when
 /// that is less, is moved to a fresh one.
 const ROTATE_WINDOW_SHARE: f64 = 0.6;
@@ -58,7 +58,7 @@ const ROTATE_IDLE_FLOOR_TOKENS: u64 = 80_000;
 /// A summary that does not end on this line was cut off and is not kept.
 const LEAF_END: &str = "[end]";
 /// Rows read per page, and a ceiling on how far back one read goes.
-const PAGE_ROWS: u32 = 500;
+pub(crate) const PAGE_ROWS: u32 = 500;
 const MAX_LINES: usize = 20_000;
 /// The tip left in the thread when it moves to a fresh session.
 pub(crate) const ROTATED_TIP_CODE: &str = "role_thread_rotated";

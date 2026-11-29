@@ -1,7 +1,7 @@
 use std::future::Future;
 
 #[path = "project_move.rs"]
-mod project_move;
+pub(crate) mod project_move;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -5088,6 +5088,9 @@ impl ConversationService {
         let content = self
             .with_thread_news(user_id, &mut row, &user_msg_id, resolved.content)
             .await;
+        // A conversation whose session could not follow it to another folder
+        // hands the fresh session the recent rounds.
+        let content = self.with_move_handoff(user_id, &mut row, &user_msg_id, content).await;
         let content = match opening {
             Some(opening) => {
                 self.with_keeper_brief(user_id, &mut row, &opening, user_msg.created_at, content)
