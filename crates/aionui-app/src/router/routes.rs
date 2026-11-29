@@ -406,6 +406,15 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     // The `@@` picker's outlet goes through ordinary user auth.
     let session_message_authenticated = session_message_user_routes(states.session_message)
         .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
+    // Moving a folder the app has work in to where it now lives on disk.
+    let relocation_authenticated = crate::relocation::relocation_routes(crate::relocation::RelocationState {
+        pool: services.database.pool().clone(),
+        home: dirs::home_dir().unwrap_or_default(),
+        managed: vec![services.data_dir.clone(), services.work_dir.clone()],
+        runtime_state: services.conversation_runtime_state.clone(),
+        task_manager: services.worker_task_manager.clone(),
+    })
+    .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: route groups built");
 
     // Antigravity permission hook callback. Deliberately NOT behind
@@ -443,7 +452,8 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         .merge(office_authenticated)
         .merge(shell_authenticated)
         .merge(assistant_authenticated)
-        .merge(session_message_authenticated);
+        .merge(session_message_authenticated)
+        .merge(relocation_authenticated);
 
     // Conditionally merge WeChat login SSE route (feature-gated)
     #[cfg(feature = "weixin")]
