@@ -91,6 +91,9 @@ pub(crate) struct AssistantConversationOverrides {
     disabled_builtin_skill_ids: Option<Vec<String>>,
     #[serde(default)]
     mcp_ids: Option<Vec<String>>,
+    /// Agent to run on instead of the assistant's own (a scheduled job's runner).
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 impl From<AssistantConversationOverridesRequest> for AssistantConversationOverrides {
@@ -102,6 +105,10 @@ impl From<AssistantConversationOverridesRequest> for AssistantConversationOverri
             skill_ids: value.skill_ids,
             disabled_builtin_skill_ids: value.disabled_builtin_skill_ids,
             mcp_ids: value.mcp_ids,
+            agent_id: value
+                .agent_id
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty()),
         }
     }
 }
@@ -2458,7 +2465,12 @@ impl ConversationService {
                 .await?;
         }
 
-        if let Some(snapshot) = assistant_snapshot.as_ref() {
+        // A conversation on a runner agent ran the assistant's rules on another
+        // CLI; its model and permission are that CLI's, not picks for the
+        // assistant, so they must not become the assistant's remembered choices.
+        if let Some(snapshot) = assistant_snapshot.as_ref()
+            && assistant_overrides.agent_id.is_none()
+        {
             self.persist_assistant_preferences_from_snapshot(user_id, snapshot)
                 .await?;
         }
@@ -2693,31 +2705,41 @@ impl ConversationService {
                 .unwrap_or_default(),
         };
 
-        let model = overrides
-            .model
-            .clone()
-            .or_else(|| match definition.default_model_mode.as_str() {
+        // A runner agent replaces the assistant's own. The assistant's model,
+        // permission and thought-level defaults name values of ITS agent (an agy
+        // model id means nothing to another CLI), so on a runner only explicit
+        // overrides apply and the runner's own defaults fill the rest.
+        let on_runner = overrides.agent_id.is_some();
+        let model = overrides.model.clone().or_else(|| {
+            if on_runner {
+                return None;
+            }
+            match definition.default_model_mode.as_str() {
                 "fixed" => definition.default_model_value.clone(),
                 "auto" => preference.as_ref().and_then(|row| row.last_model_id.clone()),
                 _ => None,
-            });
-        let permission = overrides
-            .permission
-            .clone()
-            .or_else(|| match definition.default_permission_mode.as_str() {
+            }
+        });
+        let permission = overrides.permission.clone().or_else(|| {
+            if on_runner {
+                return None;
+            }
+            match definition.default_permission_mode.as_str() {
                 "fixed" => definition.default_permission_value.clone(),
                 "auto" => preference.as_ref().and_then(|row| row.last_permission_value.clone()),
                 _ => None,
-            });
-        let thought_level =
-            overrides
-                .thought_level
-                .clone()
-                .or_else(|| match definition.default_thought_level_mode.as_str() {
-                    "fixed" => definition.default_thought_level_value.clone(),
-                    "auto" => preference.as_ref().and_then(|row| row.last_thought_level_value.clone()),
-                    _ => None,
-                });
+            }
+        });
+        let thought_level = overrides.thought_level.clone().or_else(|| {
+            if on_runner {
+                return None;
+            }
+            match definition.default_thought_level_mode.as_str() {
+                "fixed" => definition.default_thought_level_value.clone(),
+                "auto" => preference.as_ref().and_then(|row| row.last_thought_level_value.clone()),
+                _ => None,
+            }
+        });
 
         let rules_content = if let Some(dispatcher) = self.assistant_dispatcher() {
             dispatcher
@@ -2732,10 +2754,12 @@ impl ConversationService {
             .and_then(serde_json::Value::as_str)
             .or_else(|| extra.get("preset_rules").and_then(serde_json::Value::as_str))
             .unwrap_or_default();
-        let effective_agent_id = state
-            .as_ref()
-            .and_then(|row| row.agent_id_override.clone())
-            .unwrap_or_else(|| definition.agent_id.clone());
+        let effective_agent_id = overrides.agent_id.clone().unwrap_or_else(|| {
+            state
+                .as_ref()
+                .and_then(|row| row.agent_id_override.clone())
+                .unwrap_or_else(|| definition.agent_id.clone())
+        });
         let agent_binding = self
             .resolve_assistant_agent_binding(user_id, &effective_agent_id)
             .await?

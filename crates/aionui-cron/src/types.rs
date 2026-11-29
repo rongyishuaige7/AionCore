@@ -144,6 +144,10 @@ pub struct CronAgentConfig {
     pub config_options: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Agent that runs this assistant-backed job in place of the assistant's own
+    /// agent; `None` follows the assistant. Only new-conversation jobs use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_agent_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +357,7 @@ pub fn cron_job_to_response(job: &CronJob) -> CronJobResponse {
             model: c.model.clone(),
             config_options: c.config_options.clone(),
             workspace: c.workspace.clone(),
+            runner_agent_id: c.runner_agent_id.clone(),
         }
     });
 
@@ -610,6 +615,7 @@ mod tests {
                 model: None,
                 config_options: None,
                 workspace: None,
+                runner_agent_id: None,
             }),
             conversation_id: "conv_1".into(),
             conversation_title: Some("Test Conv".into()),
@@ -843,6 +849,7 @@ mod tests {
                 model: None,
                 config_options: Some(HashMap::from([("sandbox_mode".into(), "workspace-write".into())])),
                 workspace: Some("/tmp/project".into()),
+                runner_agent_id: None,
             }),
             ..sample_job()
         };
@@ -890,6 +897,7 @@ mod tests {
                 model: None,
                 config_options: None,
                 workspace: Some("/tmp/project".into()),
+                runner_agent_id: None,
             }),
             ..sample_job()
         };
@@ -921,6 +929,7 @@ mod tests {
                 }),
                 config_options: None,
                 workspace: Some("/tmp/project".into()),
+                runner_agent_id: None,
             }),
             ..sample_job()
         };

@@ -57,6 +57,10 @@ pub struct CronAgentConfigReadDto {
     pub config_options: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Agent that runs this assistant-backed job in place of the assistant's own
+    /// agent; `None` follows the assistant. Only new-conversation jobs use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -77,6 +81,10 @@ pub struct CronAgentConfigWriteDto {
     pub config_options: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Agent that runs this assistant-backed job in place of the assistant's own
+    /// agent; `None` follows the assistant. Only new-conversation jobs use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_agent_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +545,7 @@ mod tests {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         };
         let json = serde_json::to_value(&c).unwrap();
         assert!(json.get("cli_path").is_none());
@@ -561,6 +570,7 @@ mod tests {
             }),
             config_options: Some(HashMap::from([("a".into(), "b".into())])),
             workspace: Some("/ws".into()),
+            runner_agent_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         let parsed: CronAgentConfigReadDto = serde_json::from_str(&json).unwrap();
@@ -604,6 +614,7 @@ mod tests {
                     model: None,
                     config_options: None,
                     workspace: None,
+                    runner_agent_id: None,
                 }),
             },
             state: CronJobStateDto {

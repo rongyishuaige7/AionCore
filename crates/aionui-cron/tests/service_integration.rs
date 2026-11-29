@@ -1118,6 +1118,7 @@ fn make_create_req(name: &str, schedule: CronScheduleDto) -> CreateCronJobReques
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }),
     }
 }
@@ -1147,6 +1148,7 @@ fn make_cron_row_with_workspace(id: &str, user_id: &str, conversation_id: &str, 
                 model: None,
                 config_options: None,
                 workspace: Some(workspace.into()),
+                runner_agent_id: None,
             })
             .unwrap(),
         ),
@@ -1321,6 +1323,7 @@ async fn create_job_strips_legacy_agent_ids_when_assistant_id_present() {
         model: None,
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let job = svc.add_job("u1", req).await.unwrap();
@@ -1357,6 +1360,7 @@ async fn create_job_derives_assistant_runtime_without_backend_hint() {
         model: None,
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let job = svc.add_job("u1", req).await.unwrap();
@@ -1394,6 +1398,7 @@ async fn create_job_derives_runtime_type_from_aionrs_assistant() {
         }),
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let job = svc.add_job("u1", req).await.unwrap();
@@ -1427,6 +1432,7 @@ async fn create_job_derives_runtime_type_from_assistant_overlay_override() {
         }),
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let job = svc.add_job("u1", req).await.unwrap();
@@ -1449,6 +1455,7 @@ async fn create_job_allows_assistant_backed_acp_jobs_without_backend_hint() {
         model: None,
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let job = svc.add_job("u1", req).await.unwrap();
@@ -1456,6 +1463,173 @@ async fn create_job_allows_assistant_backed_acp_jobs_without_backend_hint() {
 
     assert_eq!(job.agent_type, "acp");
     assert_eq!(config.assistant_id.as_deref(), Some("assistant-2"));
+}
+
+fn empty_update() -> UpdateCronJobRequest {
+    UpdateCronJobRequest {
+        name: None,
+        description: None,
+        enabled: None,
+        schedule: None,
+        message: None,
+        execution_mode: None,
+        agent_config: None,
+        conversation_title: None,
+        max_retries: None,
+        queue_enabled: None,
+    }
+}
+
+fn runner_job_req(assistant_id: &str, runner_agent_id: &str) -> CreateCronJobRequest {
+    let mut req = make_create_req("Runner Job", every_60s());
+    req.execution_mode = Some("new_conversation".into());
+    req.agent_config = Some(aionui_api_types::CronAgentConfigWriteDto {
+        name: "Runner Job".into(),
+        cli_path: None,
+        assistant_id: Some(assistant_id.into()),
+        mode: None,
+        model_id: Some("gpt-5.4".into()),
+        model: None,
+        config_options: None,
+        workspace: None,
+        runner_agent_id: Some(format!("  {runner_agent_id} ")),
+    });
+    req
+}
+
+#[tokio::test]
+async fn create_job_with_runner_takes_the_runner_mode_and_keeps_the_assistant() {
+    let (svc, _, _, _, definition_repo, _) = setup_with_assistant_repos().await;
+    seed_assistant_definition(&definition_repo, "asstdef_runner", "assistant-runner", "claude").await;
+
+    let job = svc
+        .add_job("u1", runner_job_req("assistant-runner", "8e1acf31"))
+        .await
+        .unwrap();
+    let config = job.agent_config.as_ref().expect("agent config");
+
+    assert_eq!(job.agent_type, "acp");
+    assert_eq!(config.assistant_id.as_deref(), Some("assistant-runner"));
+    assert_eq!(config.runner_agent_id.as_deref(), Some("8e1acf31"));
+    assert_eq!(config.mode.as_deref(), Some("agent-full-access"));
+    assert_eq!(config.model_id.as_deref(), Some("gpt-5.4"));
+
+    let stored = svc.get_job("u1", &job.id).await.unwrap();
+    assert_eq!(stored.agent_type, "acp");
+    assert_eq!(
+        stored.agent_config.and_then(|config| config.runner_agent_id).as_deref(),
+        Some("8e1acf31")
+    );
+}
+
+#[tokio::test]
+async fn create_job_with_runner_runs_an_aionrs_assistant_as_acp() {
+    let (svc, _, _, _, definition_repo, _) = setup_with_assistant_repos().await;
+    seed_assistant_definition(&definition_repo, "asstdef_runner_aionrs", "assistant-aionrs", "aionrs").await;
+
+    let job = svc
+        .add_job("u1", runner_job_req("assistant-aionrs", "cc126dd5"))
+        .await
+        .unwrap();
+
+    assert_eq!(job.agent_type, "acp");
+    assert_eq!(job.agent_config.and_then(|config| config.mode).as_deref(), Some("yolo"));
+}
+
+#[tokio::test]
+async fn create_job_rejects_runners_that_cannot_run_the_job() {
+    let (svc, _, _, _, definition_repo, _) = setup_with_assistant_repos().await;
+    seed_assistant_definition(&definition_repo, "asstdef_runner_bad", "assistant-runner", "claude").await;
+
+    let unknown = svc
+        .add_job("u1", runner_job_req("assistant-runner", "missing-agent"))
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown, aionui_cron::error::CronError::InvalidAgentConfig(_)));
+    assert!(unknown.to_string().contains("not found"));
+
+    let aionrs = svc
+        .add_job("u1", runner_job_req("assistant-runner", "632f31d2"))
+        .await
+        .unwrap_err();
+    assert!(aionrs.to_string().contains("cannot run assistant jobs"));
+
+    let mut existing = runner_job_req("assistant-runner", "8e1acf31");
+    existing.execution_mode = Some("existing".into());
+    let existing = svc.add_job("u1", existing).await.unwrap_err();
+    assert!(existing.to_string().contains("new conversation"));
+}
+
+#[tokio::test]
+async fn assistant_runtime_sync_leaves_runner_jobs_on_their_runner() {
+    let (svc, _, _, _, definition_repo, overlay_repo) = setup_with_assistant_repos().await;
+    seed_assistant_definition(&definition_repo, "asstdef_runner_sync", "assistant-sync", "claude").await;
+    let runner_job = svc
+        .add_job("u1", runner_job_req("assistant-sync", "8e1acf31"))
+        .await
+        .unwrap();
+    let mut own_req = make_create_req("Own Agent Job", every_60s());
+    own_req.execution_mode = Some("new_conversation".into());
+    if let Some(config) = own_req.agent_config.as_mut() {
+        config.assistant_id = Some("assistant-sync".into());
+    }
+    let own_job = svc.add_job("u1", own_req).await.unwrap();
+
+    seed_assistant_overlay(&overlay_repo, "asstdef_runner_sync", Some("gemini")).await;
+    svc.sync_jobs_for_assistant_runtime("u1", "assistant-sync")
+        .await
+        .unwrap();
+
+    let runner_config = svc.get_job("u1", &runner_job.id).await.unwrap().agent_config.unwrap();
+    assert_eq!(runner_config.runner_agent_id.as_deref(), Some("8e1acf31"));
+    assert_eq!(runner_config.mode.as_deref(), Some("agent-full-access"));
+    assert_eq!(runner_config.model_id.as_deref(), Some("gpt-5.4"));
+    assert_eq!(runner_config.name, "assistant-sync");
+
+    let own_config = svc.get_job("u1", &own_job.id).await.unwrap().agent_config.unwrap();
+    assert_eq!(own_config.mode.as_deref(), Some("yolo"));
+}
+
+#[tokio::test]
+async fn update_job_keeps_runner_jobs_off_ongoing_conversations() {
+    let (svc, _, _, _, definition_repo, _) = setup_with_assistant_repos().await;
+    seed_assistant_definition(&definition_repo, "asstdef_runner_update", "assistant-update", "claude").await;
+    let job = svc
+        .add_job("u1", runner_job_req("assistant-update", "8e1acf31"))
+        .await
+        .unwrap();
+
+    let err = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                execution_mode: Some("existing".into()),
+                ..empty_update()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("new conversation"));
+
+    let mut cleared = runner_job_req("assistant-update", "8e1acf31")
+        .agent_config
+        .expect("agent config");
+    cleared.runner_agent_id = None;
+    let updated = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                agent_config: Some(cleared),
+                ..empty_update()
+            },
+        )
+        .await
+        .unwrap();
+    let config = updated.agent_config.expect("agent config");
+    assert_eq!(config.runner_agent_id, None);
+    assert_eq!(config.mode.as_deref(), Some("bypassPermissions"));
 }
 
 #[tokio::test]
@@ -1472,6 +1646,7 @@ async fn create_job_rejects_backend_fallback_when_assistant_id_cannot_resolve() 
         model: None,
         config_options: None,
         workspace: None,
+        runner_agent_id: None,
     });
 
     let err = svc
@@ -1706,6 +1881,7 @@ async fn update_existing_conversation_job_rejects_agent_config_changes() {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }),
         conversation_title: None,
         max_retries: None,
@@ -1745,6 +1921,7 @@ async fn update_existing_conversation_job_rejects_agent_config_even_when_switchi
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }),
         conversation_title: None,
         max_retries: None,
@@ -1956,6 +2133,7 @@ async fn update_job_strips_legacy_agent_ids_when_assistant_id_present() {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }),
         conversation_title: None,
         max_retries: None,
@@ -1993,6 +2171,7 @@ async fn update_job_rejects_when_assistant_id_cannot_resolve() {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }),
         conversation_title: None,
         max_retries: None,

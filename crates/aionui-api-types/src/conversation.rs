@@ -63,6 +63,11 @@ pub struct AssistantConversationOverridesRequest {
     pub disabled_builtin_skill_ids: Option<Vec<String>>,
     #[serde(default)]
     pub mcp_ids: Option<Vec<String>>,
+    /// Runs the conversation on this agent instead of the assistant's own. The
+    /// assistant's model, permission and thought-level defaults belong to its
+    /// agent, so they are not applied; only the explicit overrides above are.
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -526,6 +531,7 @@ mod tests {
                     skill_ids: Some(vec!["skill-a".into()]),
                     disabled_builtin_skill_ids: Some(vec!["builtin-a".into()]),
                     mcp_ids: Some(vec!["mcp-a".into()]),
+                    agent_id: None,
                 }),
             })
         );

@@ -8089,6 +8089,103 @@ async fn create_resolves_assistant_snapshot_and_updates_preferences() {
 }
 
 #[tokio::test]
+async fn create_on_runner_agent_skips_assistant_runtime_defaults_and_preferences() {
+    let resolver = Arc::new(FixedSkillResolver { names: vec![] });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([("runner-role".to_string(), "role rule body".to_string())]),
+    });
+    let (svc, _broadcaster, repo, definition_repo, _state_repo, preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    let workspace = ensure_test_workspace_path();
+
+    definition_repo
+        .upsert(&UpsertAssistantDefinitionParams {
+            id: "asstdef_runner_role",
+            assistant_id: "runner-role",
+            source: "builtin",
+            owner_type: "system",
+            source_ref: Some("runner-role"),
+            name: "Runner Role",
+            name_i18n: "{}",
+            description: Some("desc"),
+            description_i18n: "{}",
+            avatar_type: "emoji",
+            avatar_value: Some("🤖"),
+            agent_id: "claude",
+            rule_resource_type: "builtin_asset",
+            rule_resource_ref: Some("runner-role"),
+            recommended_prompts: "[]",
+            recommended_prompts_i18n: "{}",
+            default_model_mode: "fixed",
+            default_model_value: Some("claude-only-model"),
+            default_permission_mode: "fixed",
+            default_permission_value: Some("plan"),
+            default_thought_level_mode: "fixed",
+            default_thought_level_value: Some("high"),
+            default_skills_mode: "auto",
+            default_skill_ids: "[]",
+            custom_skill_names: "[]",
+            default_disabled_builtin_skill_ids: "[]",
+            default_mcps_mode: "auto",
+            default_mcp_ids: "[]",
+        })
+        .await
+        .unwrap();
+    preference_repo
+        .upsert_for_user(
+            "user-1",
+            &UpsertAssistantPreferenceParams {
+                assistant_definition_id: "asstdef_runner_role",
+                last_model_id: Some("old-model"),
+                last_permission_value: Some("workspace-write"),
+                last_thought_level_value: Some("low"),
+                last_skill_ids: "[]",
+                last_disabled_builtin_skill_ids: "[]",
+                last_mcp_ids: "[]",
+            },
+        )
+        .await
+        .unwrap();
+
+    let req: CreateConversationRequest = serde_json::from_value(json!({
+        "name": "t",
+        "assistant": {
+            "id": "runner-role",
+            "conversation_overrides": { "agent_id": " gemini " }
+        },
+        "extra": {
+            "workspace": workspace,
+            "session_mode": "yolo"
+        },
+    }))
+    .unwrap();
+    let resp = svc.create("user-1", req).await.unwrap();
+
+    assert_eq!(
+        resp.assistant.as_ref().map(|identity| identity.backend.as_str()),
+        Some("gemini")
+    );
+    assert_eq!(resp.extra["agent_id"], json!("cc126dd5"));
+    assert_eq!(resp.extra["session_mode"], json!("yolo"));
+    assert!(resp.extra.get("current_model_id").is_none());
+
+    let snapshot = repo.get_assistant_snapshot("user_1", &resp.id).await.unwrap().unwrap();
+    assert_eq!(snapshot.assistant_id, "runner-role");
+    assert_eq!(snapshot.agent_id, "cc126dd5");
+    assert_eq!(snapshot.rules_content, "role rule body");
+    assert_eq!(snapshot.resolved_model_id, None);
+
+    let pref = preference_repo
+        .get_for_user("user-1", "asstdef_runner_role")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pref.last_model_id.as_deref(), Some("old-model"));
+    assert_eq!(pref.last_permission_value.as_deref(), Some("workspace-write"));
+    assert_eq!(pref.last_thought_level_value.as_deref(), Some("low"));
+}
+
+#[tokio::test]
 async fn existing_conversation_reads_current_assistant_identity() {
     let resolver = Arc::new(FixedSkillResolver { names: vec![] });
     let dispatcher = Arc::new(StaticAssistantDispatcher {

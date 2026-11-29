@@ -452,16 +452,23 @@ impl CronService {
     ) -> Result<CronJob, CronError> {
         let schedule = schedule_from_dto(&req.schedule);
         validate_schedule(&schedule)?;
+        let agent_config_dto = req.agent_config.map(sanitize_agent_config_dto);
+        let has_runner = agent_config_dto
+            .as_ref()
+            .is_some_and(|config| config.runner_agent_id.is_some());
         let resolved_agent_type = match runtime_agent_type {
-            Some(agent_type) => agent_type,
-            None => {
-                self.resolve_new_job_agent_type(user_id, req.agent_config.as_ref())
+            Some(agent_type) if !has_runner => agent_type,
+            _ => {
+                self.resolve_new_job_agent_type(user_id, agent_config_dto.as_ref())
                     .await?
             }
         };
-        validate_aionrs_agent_config(&resolved_agent_type, req.agent_config.as_ref())?;
+        validate_aionrs_agent_config(&resolved_agent_type, agent_config_dto.as_ref())?;
 
         let execution_mode = parse_execution_mode(req.execution_mode.as_deref())?;
+        if has_runner && matches!(execution_mode, ExecutionMode::Existing) {
+            return Err(CronError::InvalidAgentConfig(RUNNER_NEEDS_NEW_CONVERSATION.into()));
+        }
         let created_by = CreatedBy::from_str(&req.created_by)?;
         let message = req.message.or(req.prompt).unwrap_or_default();
         let conversation_id = req.conversation_id.trim();
@@ -470,12 +477,12 @@ impl CronService {
                 .await?;
         }
 
-        let agent_config = match req.agent_config {
+        let agent_config = match agent_config_dto {
             Some(config) => Some(
                 self.build_cron_agent_config(
                     user_id,
                     &resolved_agent_type,
-                    sanitize_agent_config_dto(config),
+                    config,
                     assistant_backend_override.as_deref(),
                 )
                 .await?,
@@ -592,6 +599,9 @@ impl CronService {
                 self.build_cron_agent_config(&job.user_id, &job.agent_type, config_dto, None)
                     .await?,
             );
+        }
+        if matches!(job.execution_mode, ExecutionMode::Existing) && job_runner_agent_id(&job).is_some() {
+            return Err(CronError::InvalidAgentConfig(RUNNER_NEEDS_NEW_CONVERSATION.into()));
         }
         if let Some(title) = &req.conversation_title
             && !clear_conversation_binding
@@ -751,13 +761,18 @@ impl CronService {
             if !definition.name.trim().is_empty() {
                 cfg.name = definition.name.trim().to_owned();
             }
-            cfg.mode = Some(full_auto_mode.clone());
-            if runtime_agent_type == "aionrs" {
-                cfg.model = aionrs_model.clone();
-                cfg.model_id = cfg.model.as_ref().map(|m| m.model.clone());
-            } else {
-                cfg.model = None;
-                cfg.model_id = fixed_model.clone();
+            // A job with its own runner keeps the runner's mode and model; only
+            // the assistant's name follows it.
+            let on_runner = cfg.runner_agent_id.is_some();
+            if !on_runner {
+                cfg.mode = Some(full_auto_mode.clone());
+                if runtime_agent_type == "aionrs" {
+                    cfg.model = aionrs_model.clone();
+                    cfg.model_id = cfg.model.as_ref().map(|m| m.model.clone());
+                } else {
+                    cfg.model = None;
+                    cfg.model_id = fixed_model.clone();
+                }
             }
 
             if cfg == prev_cfg {
@@ -765,7 +780,11 @@ impl CronService {
             }
 
             let serialized = serde_json::to_string(&cfg)?;
-            job.agent_type = runtime_agent_type.clone();
+            job.agent_type = if on_runner {
+                RUNNER_RUNTIME_AGENT_TYPE.to_owned()
+            } else {
+                runtime_agent_type.clone()
+            };
             job.agent_config = Some(cfg);
             job.updated_at = now_ms();
             let params = UpdateCronJobParams {
@@ -1282,12 +1301,44 @@ impl CronService {
             ));
         };
 
+        if let Some(runner_agent_id) = agent_config.and_then(|config| config.runner_agent_id.as_deref()) {
+            self.resolve_runner_agent(user_id, runner_agent_id).await?;
+            return Ok(RUNNER_RUNTIME_AGENT_TYPE.to_owned());
+        }
+
         self.resolve_agent_type_for_assistant_id(user_id, assistant_id).await
+    }
+
+    /// The agent a job names to run in place of its assistant's own. It must be
+    /// enabled and must not be aionrs, whose runs need a provider model that a
+    /// runner job does not carry.
+    async fn resolve_runner_agent(&self, user_id: &str, runner_agent_id: &str) -> Result<AgentMetadataRow, CronError> {
+        let rows = self.agent_metadata_repo.list_all_for_user(user_id).await?;
+        let row = rows
+            .into_iter()
+            .find(|row| row.id == runner_agent_id)
+            .ok_or_else(|| CronError::InvalidAgentConfig(format!("runner agent '{runner_agent_id}' not found")))?;
+        if !row.enabled {
+            return Err(CronError::InvalidAgentConfig(format!(
+                "runner agent '{runner_agent_id}' is disabled"
+            )));
+        }
+        if runtime_agent_type_for_backend(&runtime_backend_for_agent(&row)) != RUNNER_RUNTIME_AGENT_TYPE {
+            return Err(CronError::InvalidAgentConfig(format!(
+                "runner agent '{runner_agent_id}' cannot run assistant jobs"
+            )));
+        }
+        Ok(row)
     }
 
     async fn resolve_job_agent_type(&self, job: &CronJob) -> Result<String, CronError> {
         if !job.agent_type.trim().is_empty() {
             return Ok(job.agent_type.clone());
+        }
+        // Not looked up: a runner deleted after the job was saved must not hide
+        // the job; its runs fail when the conversation cannot start instead.
+        if job_runner_agent_id(job).is_some() {
+            return Ok(RUNNER_RUNTIME_AGENT_TYPE.to_owned());
         }
 
         let Some(assistant_id) = job
@@ -2249,6 +2300,7 @@ impl CronService {
             model: (row.r#type == "aionrs").then(|| model.cloned()).flatten(),
             config_options: None,
             workspace: get_string(&extra, &["workspace"]),
+            runner_agent_id: None,
         };
 
         (row.r#type.clone(), Some(agent_config), snapshot_backend)
@@ -2275,15 +2327,22 @@ impl CronService {
                     "assistant '{assistant_id}' could not resolve a runtime backend"
                 ))
             })?;
-        let full_auto_mode = self
-            .resolve_cron_full_auto_mode(
-                user_id,
-                runtime_agent_type,
-                Some(assistant_id),
-                None,
-                Some(assistant_backend.as_str()),
-            )
-            .await?;
+        let full_auto_mode = match config.runner_agent_id.as_deref() {
+            Some(runner_agent_id) => {
+                let runner = self.resolve_runner_agent(user_id, runner_agent_id).await?;
+                full_auto_mode_from_metadata(&runner, runtime_agent_type)
+            }
+            None => {
+                self.resolve_cron_full_auto_mode(
+                    user_id,
+                    runtime_agent_type,
+                    Some(assistant_id),
+                    None,
+                    Some(assistant_backend.as_str()),
+                )
+                .await?
+            }
+        };
 
         Ok(CronAgentConfig {
             name: config.name,
@@ -2296,6 +2355,7 @@ impl CronService {
             model: normalize_model(config.model, runtime_agent_type)?,
             config_options: config.config_options,
             workspace: config.workspace,
+            runner_agent_id: config.runner_agent_id,
         })
     }
 
@@ -2506,6 +2566,21 @@ fn get_string(extra: &serde_json::Value, keys: &[&str]) -> Option<String> {
 // Free functions
 // ---------------------------------------------------------------------------
 
+/// Runtime type of every job that runs on its own runner agent: aionrs agents
+/// cannot be runners.
+const RUNNER_RUNTIME_AGENT_TYPE: &str = "acp";
+
+const RUNNER_NEEDS_NEW_CONVERSATION: &str =
+    "runner_agent_id only applies to jobs that start a new conversation for each run";
+
+fn job_runner_agent_id(job: &CronJob) -> Option<&str> {
+    job.agent_config
+        .as_ref()
+        .and_then(|config| config.runner_agent_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn runtime_agent_type_for_backend(backend: &str) -> &'static str {
     if backend == "aionrs" { "aionrs" } else { "acp" }
 }
@@ -2691,6 +2766,11 @@ fn sanitize_agent_config_dto(
             *value = trimmed;
         }
     }
+    config.runner_agent_id = config
+        .runner_agent_id
+        .take()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     config
 }
 
@@ -2862,6 +2942,7 @@ mod tests {
             }),
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         }
     }
 
@@ -2910,6 +2991,7 @@ mod tests {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         };
 
         let sanitized = sanitize_agent_config_dto(config);
@@ -3068,6 +3150,7 @@ mod tests {
             model: None,
             config_options: None,
             workspace: None,
+            runner_agent_id: None,
         });
         let req = UpdateCronJobRequest {
             name: None,
@@ -3085,6 +3168,7 @@ mod tests {
                 model: None,
                 config_options: None,
                 workspace: None,
+                runner_agent_id: None,
             }),
             conversation_title: None,
             max_retries: None,

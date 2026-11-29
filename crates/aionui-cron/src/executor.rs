@@ -3,7 +3,9 @@ use std::sync::{Arc, OnceLock};
 
 use aionui_ai_agent::AgentRegistry;
 use aionui_ai_agent::task_manager::IWorkerTaskManager;
-use aionui_api_types::{AssistantConversationRequest, CreateConversationRequest};
+use aionui_api_types::{
+    AssistantConversationOverridesRequest, AssistantConversationRequest, CreateConversationRequest,
+};
 use aionui_common::{
     AgentType, ProviderWithModel, WorkspacePathValidationError, now_ms, validate_workspace_path_availability,
 };
@@ -1513,10 +1515,29 @@ fn build_assistant_request(job: &CronJob) -> Option<AssistantConversationRequest
                 .map(ToOwned::to_owned)
         })?;
 
+    // A job with its own runner keeps the assistant's rules, skills and memory
+    // but runs on the runner; the assistant's model defaults belong to its own
+    // agent, so the job's model (picked from the runner's list) goes instead.
+    let conversation_overrides = config
+        .runner_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|runner| AssistantConversationOverridesRequest {
+            agent_id: Some(runner.to_owned()),
+            model: config
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
+            ..Default::default()
+        });
+
     Some(AssistantConversationRequest {
         id: assistant_id,
         locale: None,
-        conversation_overrides: None,
+        conversation_overrides,
     })
 }
 
@@ -1691,6 +1712,7 @@ mod tests {
                 model: None,
                 config_options: None,
                 workspace: Some(ensure_named_workspace_path("aionui-cron-sample-job-workspace")),
+                runner_agent_id: None,
             }),
             conversation_id: "conv_1".into(),
             conversation_title: Some("Test Conv".into()),
@@ -2068,6 +2090,7 @@ mod tests {
                 }),
                 config_options: None,
                 workspace: None,
+                runner_agent_id: None,
             }),
             ..sample_job()
         };
@@ -2095,6 +2118,7 @@ mod tests {
                 }),
                 config_options: None,
                 workspace: None,
+                runner_agent_id: None,
             }),
             ..sample_job()
         };
@@ -2130,6 +2154,7 @@ mod tests {
                 model: None,
                 config_options: None,
                 workspace: None,
+                runner_agent_id: None,
             }),
             ..sample_job()
         };
@@ -2288,6 +2313,26 @@ mod tests {
         assert_eq!(assistant.id, "custom-assistant");
         assert!(assistant.locale.is_none());
         assert!(assistant.conversation_overrides.is_none());
+    }
+
+    #[test]
+    fn build_assistant_request_runs_a_runner_job_on_its_runner_with_the_job_model() {
+        let mut job = sample_job();
+        let config = job.agent_config.as_mut().expect("sample job should carry config");
+        config.runner_agent_id = Some("dsh-agent".into());
+        config.model_id = Some(" deepseek-v4 ".into());
+
+        let assistant = build_assistant_request(&job).expect("runner job keeps its assistant");
+
+        assert_eq!(assistant.id, "assistant-sample");
+        assert_eq!(
+            assistant.conversation_overrides,
+            Some(AssistantConversationOverridesRequest {
+                agent_id: Some("dsh-agent".into()),
+                model: Some("deepseek-v4".into()),
+                ..Default::default()
+            })
+        );
     }
 
     #[tokio::test]
