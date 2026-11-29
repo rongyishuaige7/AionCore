@@ -827,6 +827,42 @@ pub struct RoleDreamerStatus {
     pub last_error: Option<String>,
 }
 
+/// One request the user keeps making of a role, as a quick phrase: what the
+/// phrase sends, and the wordings the user actually typed for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePhrase {
+    /// Stable across upkeep passes while the request stays the same.
+    pub id: String,
+    /// What the phrase sends.
+    pub text: String,
+    /// The user's own wordings, most used first.
+    #[serde(default)]
+    pub variants: Vec<String>,
+    /// How many times the user sent any of them.
+    #[serde(default)]
+    pub count: u32,
+    /// When the user last sent one (ms).
+    #[serde(default)]
+    pub last_at: TimestampMs,
+}
+
+/// A role's quick phrases, as its upkeep last drew them from the role's thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePhrasesResponse {
+    /// Most used first.
+    #[serde(default)]
+    pub phrases: Vec<RolePhrase>,
+    /// When they were last drawn (ms), 0 if never.
+    #[serde(default)]
+    pub updated_at: TimestampMs,
+    /// The thread they were drawn from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conversation_id: String,
+    /// When the newest message they counted was sent (ms).
+    #[serde(default)]
+    pub through_at: TimestampMs,
+}
+
 /// One thing the roles know about the user, shared by every role
 /// (`roles/_boss/USER.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

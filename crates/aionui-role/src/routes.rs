@@ -16,6 +16,7 @@
 //! - `GET /api/roles/{id}/timeline` — git commit history with diffs.
 //! - `POST /api/roles/{id}/revert` — create a forward git revert commit.
 //! - `POST /api/roles/{id}/dream` — run S5 dreamer maintenance on demand.
+//! - `GET /api/roles/{id}/phrases` — the quick phrases the role's upkeep drew from its thread.
 //! - `DELETE /api/roles/{id}` — dismiss the role (and pause/clean its cron jobs).
 //! - `GET /api/roles/_boss` — what every role knows about the user.
 //! - `DELETE /api/roles/_boss/{entry_id}` — the user takes one of those back.
@@ -29,8 +30,8 @@
 use aionui_api_types::{
     ApiResponse, ForgetKeeperDebriefItemRequest, KeeperBriefResponse, KeeperDebrief, KeeperDebriefResponse,
     KeeperDebriefsResponse, OutdatedKeeperLessonRequest, RoleBossProfileResponse, RoleDreamResponse,
-    RoleKeepersResponse, RoleListResponse, RoleProposalChange, RoleResponse, RoleRevertRequest, RoleTimelineResponse,
-    SetRoleProjectsRequest, UpdateRoleMemoryRequest, UpsertRoleRequest,
+    RoleKeepersResponse, RoleListResponse, RolePhrasesResponse, RoleProposalChange, RoleResponse, RoleRevertRequest,
+    RoleTimelineResponse, SetRoleProjectsRequest, UpdateRoleMemoryRequest, UpsertRoleRequest,
 };
 use aionui_common::{ApiError, AuthenticatedUserId, RuntimeHelperCaller, now_ms};
 use axum::extract::{Extension, Path, State};
@@ -64,6 +65,7 @@ pub fn role_routes(state: RoleRouterState) -> Router {
         .route("/api/roles/{id}/timeline", get(get_timeline))
         .route("/api/roles/{id}/revert", post(revert_role))
         .route("/api/roles/{id}/dream", post(dream_role))
+        .route("/api/roles/{id}/phrases", get(get_phrases))
         .route("/api/roles/{id}/debriefs", get(list_debriefs))
         .route(
             "/api/roles/{id}/debriefs/{debrief_id}/forget",
@@ -350,6 +352,14 @@ async fn dream_role(
         archived_progress,
         ..Default::default()
     })))
+}
+
+async fn get_phrases(
+    State(state): State<RoleRouterState>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<RolePhrasesResponse>>, ApiError> {
+    let phrases = state.service.phrases(&id).await.map_err(to_api_error)?;
+    Ok(Json(ApiResponse::ok(phrases)))
 }
 
 async fn delete_role(

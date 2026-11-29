@@ -191,6 +191,8 @@ pub struct RoleDreamTasksOutcome {
     pub curated_memory: Option<String>,
     pub retrospective_ran: bool,
     pub condensed_batches: usize,
+    /// Whether the role's quick phrases were drawn again from its thread.
+    pub phrases_drawn: bool,
     /// Why a step that was due did not get done, for the role's dreamer state.
     pub error: Option<String>,
 }
@@ -256,7 +258,7 @@ pub(crate) fn parse_retrospective_output(raw: &str) -> Option<(Vec<PlaybookDelta
     Some((parsed.playbook, parsed.boss_profile))
 }
 
-fn extract_json_object(text: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     (start <= end).then_some(&text[start..=end])
@@ -525,7 +527,7 @@ impl ConversationService {
 
     /// Execute the LLM-assisted portions of S5 Nightly Dreamer for `assistant_id`
     /// (memory verify & curate when needed, weekly retrospective + boss profile,
-    /// and LCM leaf condensation). A pass the user asked for (`on_demand`)
+    /// LCM leaf condensation, and the quick phrases drawn from the thread). A pass the user asked for (`on_demand`)
     /// reviews the lessons whenever there is evidence and tidies shorter notes.
     pub async fn run_role_dreamer_tasks(
         &self,
@@ -654,6 +656,17 @@ impl ConversationService {
             && let Some(port) = &port
         {
             port.catch_up_recall(user_id, assistant_id).await;
+        }
+
+        // 4. Quick phrases from the ways the user asks the role for the same thing.
+        if let (Some(port), Some(thread_id)) = (&port, thread_conversation_id) {
+            match self
+                .refresh_role_phrases(port, user_id, assistant_id, thread_id, generator.as_ref())
+                .await
+            {
+                Ok(drawn) => outcome.phrases_drawn = drawn,
+                Err(error) => errors.push(error),
+            }
         }
 
         if !errors.is_empty() {

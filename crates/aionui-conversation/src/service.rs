@@ -226,6 +226,16 @@ pub trait ConversationRolePort: Send + Sync {
         None
     }
 
+    /// The quick phrases the role's upkeep last drew from its thread.
+    async fn role_phrases(&self, _assistant_id: &str) -> Option<aionui_api_types::RolePhrasesResponse> {
+        None
+    }
+
+    /// Keep `phrases` as the role's quick phrases; `false` when they were not kept.
+    async fn save_role_phrases(&self, _assistant_id: &str, _phrases: &aionui_api_types::RolePhrasesResponse) -> bool {
+        false
+    }
+
     /// What the keeper of `project_id` already knows of the project, as
     /// material for an automatic save of a conversation there with
     /// `assistant_id`, and how many saves it made since `since` (ms). `None`

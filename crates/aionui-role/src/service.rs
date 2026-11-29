@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use aionui_api_types::{
     KeeperBrief, PlaybookDeltaOp, ROLE_SEND_TOOL_NAME, RoleBossItem, RoleCommit, RoleDreamerStatus, RoleExpandRequest,
-    RoleExpandResponse, RoleKeeper, RoleKeptProject, RoleProgress, RoleProjectClaim, RoleProposal, RoleProposalChange,
-    RoleRecallRequest, RoleRecallResponse, RoleReport, RoleReportOutcome, RoleResponse, SetRoleProjectsRequest,
-    TeamToolName, UpsertRoleRequest,
+    RoleExpandResponse, RoleKeeper, RoleKeptProject, RolePhrasesResponse, RoleProgress, RoleProjectClaim, RoleProposal,
+    RoleProposalChange, RoleRecallRequest, RoleRecallResponse, RoleReport, RoleReportOutcome, RoleResponse,
+    SetRoleProjectsRequest, TeamToolName, UpsertRoleRequest,
 };
 use aionui_common::now_ms;
 use tokio::sync::Mutex;
@@ -1138,6 +1138,24 @@ impl RoleService {
             .map(|error| error.trim().chars().take(MAX_DREAMER_ERROR_CHARS).collect())
             .unwrap_or_default();
         self.store.write_dreamer_state(id, &state).await
+    }
+
+    /// The quick phrases `id`'s upkeep last drew from its thread.
+    pub async fn phrases(&self, id: &str) -> Result<RolePhrasesResponse, RoleError> {
+        validate_role_id(id)?;
+        if self.store.read_definition(id).await?.is_none() {
+            return Err(RoleError::NotFound(id.to_owned()));
+        }
+        self.store.read_phrases(id).await
+    }
+
+    /// Keep `phrases` as `id`'s quick phrases, in place of the last ones.
+    pub async fn save_phrases(&self, id: &str, phrases: &RolePhrasesResponse) -> Result<(), RoleError> {
+        validate_role_id(id)?;
+        if self.store.read_definition(id).await?.is_none() {
+            return Err(RoleError::NotFound(id.to_owned()));
+        }
+        self.store.write_phrases(id, phrases).await
     }
 
     /// Where `id`'s upkeep stands.

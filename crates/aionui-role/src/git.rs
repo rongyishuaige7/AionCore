@@ -4,7 +4,7 @@
 //! repository tracking durable identity and learned knowledge (`role.json`,
 //! `memory/MEMORY.md`, `memory/PLAYBOOK.md`, `memory/PLAYBOOK-archived.md`).
 //! High-frequency runtime state (`thread.json`, `thread-leaves/`, `progress/`,
-//! `proposals.json`, `dreamer.json`) stays out of version control.
+//! `proposals.json`, `dreamer.json`, `phrases.json`) stays out of version control.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,7 @@ thread.json
 thread-leaves/
 proposals.json
 dreamer.json
+phrases.json
 .playbook_meta.json
 memory/archive/
 memory/progress/

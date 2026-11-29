@@ -173,6 +173,59 @@ async fn a_task_in_progress_shows_on_the_role_and_can_be_closed_over_http() {
     assert_eq!(body["code"], "role_not_found");
 }
 
+#[tokio::test]
+async fn the_quick_phrases_the_upkeep_drew_are_read_over_http() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Arc::new(RoleService::new(root.path().join("roles")));
+    let app = role_routes(RoleRouterState::new(service.clone()));
+    send(&app, Method::PUT, "/api/roles/netops", Some(json!({}))).await;
+
+    // Before the first upkeep there are none.
+    let (status, body) = send(&app, Method::GET, "/api/roles/netops/phrases", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["phrases"], json!([]));
+    assert_eq!(body["data"]["updated_at"], 0);
+
+    service
+        .save_phrases(
+            "netops",
+            &aionui_api_types::RolePhrasesResponse {
+                phrases: vec![aionui_api_types::RolePhrase {
+                    id: "ph-1".to_owned(),
+                    text: "看看两个沙箱最近的网络情况".to_owned(),
+                    variants: vec!["看看当前网络怎么了".to_owned(), "沙箱网络正常吗".to_owned()],
+                    count: 7,
+                    last_at: 90,
+                }],
+                updated_at: 100,
+                conversation_id: "thread-1".to_owned(),
+                through_at: 90,
+            },
+        )
+        .await
+        .unwrap();
+    let (status, body) = send(&app, Method::GET, "/api/roles/netops/phrases", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["phrases"][0]["text"], "看看两个沙箱最近的网络情况");
+    assert_eq!(body["data"]["phrases"][0]["variants"][1], "沙箱网络正常吗");
+    assert_eq!(body["data"]["phrases"][0]["count"], 7);
+    assert_eq!(body["data"]["through_at"], 90);
+
+    let (status, body) = send(&app, Method::GET, "/api/roles/nobody/phrases", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "role_not_found");
+    let (status, body) = send(&app, Method::GET, "/api/roles/%2E%2E%2Fescape/phrases", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "role_invalid_id");
+    assert!(
+        service
+            .save_phrases("nobody", &aionui_api_types::RolePhrasesResponse::default())
+            .await
+            .is_err()
+    );
+    assert!(!root.path().join("roles").join("nobody").exists());
+}
+
 async fn send_as_agent(
     app: &Router,
     method: Method,

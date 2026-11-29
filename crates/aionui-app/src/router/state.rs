@@ -1190,6 +1190,20 @@ impl aionui_conversation::ConversationRolePort for RoleServiceConversationPort {
         }
     }
 
+    async fn role_phrases(&self, assistant_id: &str) -> Option<aionui_api_types::RolePhrasesResponse> {
+        self.roles.service.phrases(assistant_id).await.ok()
+    }
+
+    async fn save_role_phrases(&self, assistant_id: &str, phrases: &aionui_api_types::RolePhrasesResponse) -> bool {
+        match self.roles.service.save_phrases(assistant_id, phrases).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(assistant_id, error = %error, "conversation: role phrases not saved");
+                false
+            }
+        }
+    }
+
     async fn next_uncondensed_leaf_batch(
         &self,
         assistant_id: &str,

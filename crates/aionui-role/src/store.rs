@@ -8,7 +8,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use aionui_api_types::{KeeperDebrief, KeeperLastStop, RoleKeptProject, RoleProposal, RoleReport};
+use aionui_api_types::{KeeperDebrief, KeeperLastStop, RoleKeptProject, RolePhrasesResponse, RoleProposal, RoleReport};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RoleError;
@@ -22,6 +22,7 @@ const PLAYBOOK_ARCHIVED_FILE: &str = "PLAYBOOK-archived.md";
 const PLAYBOOK_META_FILE: &str = ".playbook_meta.json";
 const PROPOSALS_FILE: &str = "proposals.json";
 const DREAMER_FILE: &str = "dreamer.json";
+const PHRASES_FILE: &str = "phrases.json";
 const BOSS_DIR: &str = "_boss";
 const BOSS_FILE: &str = "USER.md";
 const ARCHIVE_DIR: &str = "archive";
@@ -463,6 +464,21 @@ impl RoleStore {
     pub(crate) async fn write_dreamer_state(&self, id: &str, state: &DreamerState) -> Result<(), RoleError> {
         let raw = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
         write_atomic(&self.role_dir(id).join(DREAMER_FILE), &raw).await
+    }
+
+    /// The role's quick phrases as its upkeep last drew them; empty before the first time.
+    pub(crate) async fn read_phrases(&self, id: &str) -> Result<RolePhrasesResponse, RoleError> {
+        let raw = match tokio::fs::read_to_string(self.role_dir(id).join(PHRASES_FILE)).await {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(RolePhrasesResponse::default()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub(crate) async fn write_phrases(&self, id: &str, phrases: &RolePhrasesResponse) -> Result<(), RoleError> {
+        let raw = serde_json::to_vec_pretty(phrases).map_err(std::io::Error::other)?;
+        write_atomic(&self.role_dir(id).join(PHRASES_FILE), &raw).await
     }
 
     pub(crate) async fn read_memory(&self, id: &str) -> Result<String, RoleError> {

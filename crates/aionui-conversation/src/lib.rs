@@ -10,6 +10,7 @@ mod keeper_debrief;
 pub(crate) mod message_cursor;
 mod message_persistence;
 pub mod response_middleware;
+mod role_phrases;
 mod role_retrospective;
 mod role_thread;
 mod role_thread_sync;

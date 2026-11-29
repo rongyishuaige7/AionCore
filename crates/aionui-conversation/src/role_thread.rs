@@ -542,7 +542,7 @@ fn usage_of(raw: Option<&str>) -> (Option<u64>, Option<u64>) {
 impl ConversationService {
     /// Every carried message of a thread after `after` (all of them for
     /// `None`), oldest first.
-    async fn thread_lines(
+    pub(crate) async fn thread_lines(
         &self,
         user_id: &str,
         conversation_id: &str,
