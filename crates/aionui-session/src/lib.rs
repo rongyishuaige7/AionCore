@@ -56,7 +56,7 @@ pub use adapter::{AgentIo, ManagedProcessIo, is_valid_claude_permission_mode};
 // `command`/`session` modules that forced the `BackendCommand`/`BackendSessionSpec`
 // aliases, so these are now exported under their plain names.
 pub use backend::{
-    AcpConnection, AcpSessionBackend, Admission, AntigravityConnection, AntigravitySessionBackend,
+    AcpConnection, AcpSessionBackend, Admission, AgentStop, AntigravityConnection, AntigravitySessionBackend,
     BackendCapabilityDescriptor, BackendConnection, BackendError, CancelTarget, ClaudeConnection, ClaudeSessionBackend,
     CodexConnection, CodexSessionBackend, Command, CommandMeta, CommandReceipt, ContentBlock, ConversationSession,
     ExternalPermissionOutcome, McpServerSpec, McpTransport, MsgStatus, Orchestrator, PendingMessage,

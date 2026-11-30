@@ -25,15 +25,17 @@ use aionui_process::Spawner;
 use futures_util::stream::BoxStream;
 use tokio::sync::{Mutex, broadcast, oneshot};
 
+use super::CODE_WAITING_ON_BACKGROUND;
 use super::argv::{ArgvInput, build_argv};
+use super::background::{BackgroundCommands, short_command, stop_nudge};
 use super::models::probe_models;
 use super::permission_policy::{auto_approve_reason, input_touches_sensitive_path};
 use super::skills::skill_commands_from_dirs;
 use super::translate::Translator;
-use super::wire::parse_line;
+use super::wire::{AgyEvent, parse_line};
 use crate::backend::cli_version::session_drift_notice;
 use crate::backend::types::{
-    Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, ExternalPermissionOutcome,
+    Admission, AgentStop, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, ExternalPermissionOutcome,
     PendingPermissionView, PermissionDecision, SessionEnvelope, SessionSpec,
 };
 use crate::backend::{BackendConnection, SessionBackend, SessionConfig};
@@ -41,7 +43,7 @@ use crate::capability::{
     BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModelInfo, PromptAcceptedSource, SignalSet,
     SlashCommandInfo,
 };
-use crate::event::{PermissionKind, SessionEvent, TurnOutcome};
+use crate::event::{LocalizedText, NoticeLevel, PermissionKind, SessionEvent, TurnOutcome};
 
 /// The literal placeholder AionUi's team-creation flow persisted as a member's
 /// model when an assistant had no concrete model (AionUi
@@ -288,6 +290,7 @@ impl BackendConnection for AntigravityConnection {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -382,6 +385,9 @@ pub struct AntigravitySessionBackend {
     /// Cleared whenever the session mode changes so approvals made under a
     /// looser mode never leak into a stricter one.
     always_allowed_tools: Arc<std::sync::RwLock<HashSet<String>>>,
+    /// The current turn's `run_command` steps still waiting for their DONE,
+    /// i.e. the ones agy moved to the background. Read by the `Stop` hook.
+    background: Arc<std::sync::Mutex<BackgroundCommands>>,
 }
 
 struct PendingPermission {
@@ -678,6 +684,9 @@ impl AntigravitySessionBackend {
 
     async fn start_turn(&self, content: Vec<ContentBlock>) -> Result<u64, BackendError> {
         let turn_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut background) = self.background.lock() {
+            background.clear();
+        }
         let input = ArgvInput {
             prompt: Self::prompt_text(&content),
             resume_conversation_id: self.anchor.lock().await.clone(),
@@ -746,6 +755,7 @@ impl AntigravitySessionBackend {
         // to outlive this reader task.
         let anchor = Arc::clone(&self.anchor);
         let current = Arc::clone(&self.current);
+        let background = Arc::clone(&self.background);
 
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -766,6 +776,11 @@ impl AntigravitySessionBackend {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let Some(ev) = parse_line(&line) else { continue };
+                    if let AgyEvent::StepUpdate(su) = &ev
+                        && let Ok(mut background) = background.lock()
+                    {
+                        background.observe(su);
+                    }
                     for out in translator.translate(ev) {
                         match out {
                             SessionEvent::MessageDelta { item_id, text } => {
@@ -1254,6 +1269,50 @@ impl SessionBackend for AntigravitySessionBackend {
             }
         }
     }
+
+    async fn on_agent_stop(&self, stop: AgentStop) -> Option<String> {
+        let running = self.background.lock().map(|b| b.snapshot()).unwrap_or_default();
+        if let Some(reason) = stop_nudge(&stop, &running) {
+            tracing::info!(
+                session_id = %self.session_id,
+                running = running.len(),
+                "antigravity: asked agy to settle its background commands before ending the turn"
+            );
+            return Some(reason);
+        }
+        // The model is done, but agy will not show its reply until the
+        // background work ends. Say so, or the turn just looks frozen.
+        if !stop.fully_idle
+            && let Some((_, command)) = running.first()
+        {
+            let command = short_command(command);
+            let count = running.len();
+            tracing::info!(
+                session_id = %self.session_id,
+                running = count,
+                reason = %stop.termination_reason,
+                "antigravity: turn is waiting on background commands"
+            );
+            self.emit(
+                self.turn_gen.load(Ordering::SeqCst),
+                SessionEvent::Notice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "agy is waiting for {count} background command(s) to end, starting with `{command}`. \
+                         What it did after starting them, its reply included, appears when they end; agy \
+                         stops them after 1 hour. Stopping the conversation now discards that part."
+                    ),
+                    localized: Some(
+                        LocalizedText::new(CODE_WAITING_ON_BACKGROUND)
+                            .with("command", command)
+                            .with("count", count),
+                    ),
+                    supersedes_key: None,
+                },
+            );
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1392,6 +1451,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -1694,6 +1754,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2025,6 +2086,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2102,6 +2164,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2144,6 +2207,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2294,6 +2358,7 @@ mod tests {
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            background: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),

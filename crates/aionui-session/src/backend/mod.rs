@@ -46,7 +46,7 @@ pub use rehydrate::rehydrate;
 // core; it is consumed intra-crate by the claude/codex/acp backend impls (each
 // embeds a `SuspendController`), so it is not re-exported from the crate root.
 pub use types::{
-    Admission, BackendError, CancelTarget, Command, CommandMeta, CommandReceipt, ContentBlock,
+    Admission, AgentStop, BackendError, CancelTarget, Command, CommandMeta, CommandReceipt, ContentBlock,
     ExternalPermissionOutcome, PendingPermissionView, PermissionDecision, QuestionAnswer, SessionEnvelope,
     SessionInfoKind, SessionSpec, StateSnapshot, Tier2Checkpoint, TransitionReason, command_name,
 };
@@ -147,6 +147,15 @@ pub trait SessionBackend: Send + Sync {
         _input: serde_json::Value,
     ) -> ExternalPermissionOutcome {
         ExternalPermissionOutcome::Denied
+    }
+
+    /// The agent loop is about to stop. `Some(reason)` keeps it going, with the
+    /// reason handed to the model; `None` lets it stop.
+    ///
+    /// Only Antigravity calls this, from its `Stop` hook. The default lets the
+    /// agent stop, which is what happens with no hook at all.
+    async fn on_agent_stop(&self, _stop: AgentStop) -> Option<String> {
+        None
     }
 }
 

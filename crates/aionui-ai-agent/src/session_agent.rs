@@ -736,6 +736,14 @@ impl SessionAgentTask {
         self.backend.request_external_permission(tool_name, input).await
     }
 
+    /// agy's root agent is about to stop; `Some(reason)` asks it to go on.
+    ///
+    /// Only Antigravity uses this, from its `Stop` hook. Every other backend
+    /// lets the stop through via the trait default.
+    pub async fn on_agent_stop(&self, stop: aionui_session::AgentStop) -> Option<String> {
+        self.backend.on_agent_stop(stop).await
+    }
+
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
         self.backend
             .pending_permission_requests()

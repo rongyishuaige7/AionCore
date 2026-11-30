@@ -186,6 +186,23 @@ impl ExternalPermissionOutcome {
     }
 }
 
+/// An agent loop about to stop, as agy reports it to its `Stop` hook.
+///
+/// agy calls the hook every time the model ends a turn, including when it ends
+/// one while commands it sent to the background are still running. In that
+/// case headless agy does not exit: it idles until those commands end (or its
+/// print timeout fires), and its stream shows nothing in the meantime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentStop {
+    /// `EXECUTOR_TERMINATION_REASON_*` without the prefix, e.g. `NO_TOOL_CALL`
+    /// for a model that simply finished.
+    pub termination_reason: String,
+    /// False while any background task is still running.
+    pub fully_idle: bool,
+    /// True once a `Stop` hook has already kept this turn going.
+    pub continuation_active: bool,
+}
+
 /// One answered claude `AskUserQuestion` question (§C1 / task #83). `question` is
 /// the exact question TEXT (claude's `answers` map is keyed by it — the input
 /// schema guarantees question texts are unique). `labels` are the chosen option

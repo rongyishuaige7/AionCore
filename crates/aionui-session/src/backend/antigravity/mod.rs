@@ -17,7 +17,12 @@ pub(crate) const CODE_STEPS_FAILED: &str = "ANTIGRAVITY_STEPS_FAILED";
 /// i18n key for the "the connection dropped after the reply was complete"
 /// notice, interpolating `{{detail}}` (agy's own error line).
 pub(crate) const CODE_DISCONNECTED_AFTER_REPLY: &str = "ANTIGRAVITY_DISCONNECTED_AFTER_REPLY";
+/// i18n key for "the reply is written but agy is waiting for a background
+/// command to end before it shows anything", interpolating `{{command}}` and
+/// `{{count}}`.
+pub(crate) const CODE_WAITING_ON_BACKGROUND: &str = "ANTIGRAVITY_WAITING_ON_BACKGROUND";
 
+mod background;
 mod conn;
 mod models;
 mod permission_policy;

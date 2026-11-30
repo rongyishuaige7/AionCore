@@ -30,6 +30,7 @@ pub struct AntigravityHookRouterState {
 pub fn antigravity_hook_routes(state: AntigravityHookRouterState) -> Router {
     Router::new()
         .route("/internal/antigravity-hook/{conversation_id}", post(handle_hook))
+        .route("/internal/antigravity-hook/{conversation_id}/stop", post(handle_stop))
         .with_state(state)
 }
 
@@ -89,6 +90,62 @@ async fn handle_hook(
     Json(hook_output_for_outcome(outcome))
 }
 
+/// agy's `Stop` hook: its root agent is about to end the turn.
+///
+/// Answers `{"decision":"continue","reason":…}` to keep it going, anything
+/// else to let it stop. Unlike a tool approval, every failure here lets the
+/// stop through: holding a turn open is never the safe default.
+async fn handle_stop(
+    State(state): State<AntigravityHookRouterState>,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let let_stop = || Json(serde_json::json!({ "decision": "stop" }));
+    let presented = headers
+        .get(AntigravityHookConfig::TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !state.tokens.verify(&conversation_id, presented) {
+        tracing::warn!("antigravity stop hook: rejected a callback with an invalid token");
+        return let_stop();
+    }
+    let Some(AgentInstance::Session(task)) = state.task_manager.get_task(&conversation_id) else {
+        return let_stop();
+    };
+    let stop = agent_stop_from(&input);
+    let reason = task.on_agent_stop(stop.clone()).await;
+    tracing::info!(
+        conversation_id = %conversation_id,
+        termination_reason = %stop.termination_reason,
+        fully_idle = stop.fully_idle,
+        continuation_active = stop.continuation_active,
+        keep_going = reason.is_some(),
+        "antigravity stop hook answered"
+    );
+    match reason {
+        Some(reason) => Json(serde_json::json!({ "decision": "continue", "reason": reason })),
+        None => let_stop(),
+    }
+}
+
+/// Read agy's `Stop` payload. A field it did not send counts as "nothing is
+/// running and no hook has kept the turn going", which lets the stop through.
+fn agent_stop_from(input: &serde_json::Value) -> aionui_session::AgentStop {
+    aionui_session::AgentStop {
+        termination_reason: input
+            .get("terminationReason")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        fully_idle: input.get("fullyIdle").and_then(|v| v.as_bool()).unwrap_or(true),
+        continuation_active: input
+            .get("continuationActive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    }
+}
+
 fn hook_output_for_outcome(outcome: aionui_session::ExternalPermissionOutcome) -> AntigravityHookOutput {
     match outcome {
         aionui_session::ExternalPermissionOutcome::Approved => AntigravityHookOutput::allow("approved in AionUi"),
@@ -141,6 +198,37 @@ mod tests {
             h.insert(AntigravityHookConfig::TOKEN_HEADER, t.parse().unwrap());
         }
         h
+    }
+
+    #[test]
+    fn a_stop_payload_missing_fields_lets_the_agent_stop() {
+        let stop = agent_stop_from(&serde_json::json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "continuationActive": false,
+        }));
+        assert_eq!(stop.termination_reason, "NO_TOOL_CALL");
+        assert!(!stop.fully_idle);
+        let bare = agent_stop_from(&serde_json::json!({}));
+        assert!(bare.fully_idle && !bare.continuation_active);
+    }
+
+    #[tokio::test]
+    async fn a_stop_with_a_bad_token_or_no_session_is_let_through() {
+        let (st, tokens) = state();
+        let body = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false});
+        let Json(out) = handle_stop(
+            State(st.clone()),
+            Path("conv-1".into()),
+            headers_with(Some("wrong")),
+            Json(body.clone()),
+        )
+        .await;
+        assert_eq!(out["decision"], "stop");
+        let token = tokens.issue("conv-1");
+        let Json(out) = handle_stop(State(st), Path("conv-1".into()), headers_with(Some(&token)), Json(body)).await;
+        assert_eq!(out["decision"], "stop");
     }
 
     #[tokio::test]

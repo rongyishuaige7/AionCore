@@ -114,6 +114,14 @@ pub fn hooks_json_body(hook_binary: &Path) -> String {
                     "command": command,
                 }],
             }],
+            // The same binary answers when the root agent is about to end its
+            // turn, so a model that walks away from a running background
+            // command is asked to settle it first. Flat list: `Stop` has no
+            // matcher.
+            "Stop": [{
+                "type": "command",
+                "command": command,
+            }],
         }
     });
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_owned())
@@ -176,6 +184,10 @@ mod tests {
         assert_eq!(
             entry["PreToolUse"][0]["hooks"][0]["command"],
             "\"/opt/aionui/backend\" antigravity-hook"
+        );
+        assert_eq!(
+            entry["Stop"][0]["command"],
+            entry["PreToolUse"][0]["hooks"][0]["command"]
         );
 
         // The decision must never be baked into the file: AionUi owns it at

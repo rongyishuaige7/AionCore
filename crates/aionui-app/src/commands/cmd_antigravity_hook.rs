@@ -1,9 +1,12 @@
-//! `aioncore antigravity-hook`: agy's PreToolUse gate.
+//! `aioncore antigravity-hook`: agy's PreToolUse gate, and its Stop hook.
 //!
 //! agy runs this once per tool call, writing the request to our stdin and
 //! reading the decision from our stdout. We forward the request to the running
 //! AionUi backend, which raises a permission card and blocks until the user
 //! answers.
+//!
+//! agy also runs it when its root agent is about to end the turn (`Stop`). That
+//! call is forwarded too, and FAILS OPEN: a stop we cannot answer is let through.
 //!
 //! FAIL-CLOSED: when invoked inside an AionUi-managed session, every failure
 //! path (missing env, unreachable backend, malformed payload, timeout) answers
@@ -40,24 +43,98 @@ enum HostAncestry {
     Unknown,
 }
 
+/// A Stop answer must come back fast: agy blocks its loop on the hook, and the
+/// backend answers from memory.
+const STOP_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Any decision other than `continue` lets agy stop.
+const LET_STOP: &str = r#"{"decision":"stop"}"#;
+
 pub(crate) async fn run_antigravity_hook() -> ExitCode {
-    let decision = decide().await;
-    let body = serde_json::to_string(&decision).unwrap_or_else(|_| {
-        // Serializing our own type cannot realistically fail, but agy MUST get
-        // parseable JSON or it will treat the hook as broken.
-        r#"{"decision":"deny","reason":"aionui hook could not serialize its answer"}"#.to_owned()
-    });
+    let mut raw = String::new();
+    let body = match tokio::io::stdin().read_to_string(&mut raw).await {
+        Ok(_) if is_stop_event(&raw) => answer_stop(raw).await,
+        Ok(_) => serialize_decision(&decide(raw).await),
+        Err(e) => serialize_decision(&AntigravityHookOutput::deny(format!(
+            "aionui hook could not read the request: {e}"
+        ))),
+    };
     let mut stdout = tokio::io::stdout();
     let _ = stdout.write_all(body.as_bytes()).await;
     let _ = stdout.flush().await;
     ExitCode::SUCCESS
 }
 
-async fn decide() -> AntigravityHookOutput {
-    let mut raw = String::new();
-    if let Err(e) = tokio::io::stdin().read_to_string(&mut raw).await {
-        return AntigravityHookOutput::deny(format!("aionui hook could not read the request: {e}"));
+fn serialize_decision(decision: &AntigravityHookOutput) -> String {
+    serde_json::to_string(decision).unwrap_or_else(|_| {
+        // Serializing our own type cannot realistically fail, but agy MUST get
+        // parseable JSON or it will treat the hook as broken.
+        r#"{"decision":"deny","reason":"aionui hook could not serialize its answer"}"#.to_owned()
+    })
+}
+
+/// Whether agy is calling about the end of a turn rather than a tool.
+fn is_stop_event(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    match v.get("hookEventName").and_then(|n| n.as_str()) {
+        Some(name) => name.eq_ignore_ascii_case("stop"),
+        None => v.get("toolCall").is_none() && v.get("terminationReason").is_some(),
     }
+}
+
+/// Forward a `Stop` to AionUi and relay its answer; let the stop through on any
+/// failure.
+async fn answer_stop(raw: String) -> String {
+    let base_url = match std::env::var(AntigravityHookConfig::ENV_BASE_URL) {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return LET_STOP.to_owned(),
+    };
+    let token = std::env::var(AntigravityHookConfig::ENV_TOKEN).unwrap_or_default();
+    let Some(conversation_id) = std::env::var(AntigravityHookConfig::ENV_CONVERSATION_ID)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        return LET_STOP.to_owned();
+    };
+    let url = format!(
+        "{}/internal/antigravity-hook/{conversation_id}/stop",
+        base_url.trim_end_matches('/')
+    );
+    let Ok(client) = reqwest::Client::builder().timeout(STOP_CALLBACK_TIMEOUT).build() else {
+        return LET_STOP.to_owned();
+    };
+    match client
+        .post(&url)
+        .header(AntigravityHookConfig::TOKEN_HEADER, token)
+        .header("content-type", "application/json")
+        .body(raw)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            stop_answer_from_response(status, &body)
+        }
+        Err(_) => LET_STOP.to_owned(),
+    }
+}
+
+/// Relay AionUi's answer only when it is a well-formed `continue`; anything
+/// else becomes a plain stop.
+fn stop_answer_from_response(status: reqwest::StatusCode, body: &str) -> String {
+    if !status.is_success() {
+        return LET_STOP.to_owned();
+    }
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) if v.get("decision").and_then(|d| d.as_str()) == Some("continue") => body.to_owned(),
+        _ => LET_STOP.to_owned(),
+    }
+}
+
+async fn decide(raw: String) -> AntigravityHookOutput {
     let input: AntigravityHookInput = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(e) => return AntigravityHookOutput::deny(format!("aionui hook could not parse the request: {e}")),
@@ -387,6 +464,34 @@ mod tests {
     fn an_approval_is_passed_through_unchanged() {
         let out = decision_from_response(reqwest::StatusCode::OK, r#"{"decision":"allow"}"#);
         assert_eq!(out.decision, AntigravityHookDecision::Allow);
+    }
+
+    #[test]
+    fn a_stop_is_told_apart_from_a_tool_call() {
+        assert!(is_stop_event(
+            r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}"#
+        ));
+        assert!(!is_stop_event(
+            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{}}}"#
+        ));
+        // Without the event name, a termination reason and no tool call is a stop.
+        assert!(is_stop_event(r#"{"terminationReason":"NO_TOOL_CALL"}"#));
+        assert!(!is_stop_event("not json"));
+    }
+
+    #[test]
+    fn only_a_clear_continue_holds_the_turn_open() {
+        let keep = r#"{"decision":"continue","reason":"settle task-46"}"#;
+        assert_eq!(stop_answer_from_response(reqwest::StatusCode::OK, keep), keep);
+        assert_eq!(
+            stop_answer_from_response(reqwest::StatusCode::OK, r#"{"decision":"stop"}"#),
+            LET_STOP
+        );
+        assert_eq!(stop_answer_from_response(reqwest::StatusCode::OK, "garbage"), LET_STOP);
+        assert_eq!(
+            stop_answer_from_response(reqwest::StatusCode::FORBIDDEN, keep),
+            LET_STOP
+        );
     }
 
     #[test]
