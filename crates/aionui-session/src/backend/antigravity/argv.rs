@@ -48,6 +48,10 @@ pub(crate) struct ArgvInput {
     /// Skill-delivery args (allow-list entries). agy ignored `extra_args`
     /// entirely before this.
     pub extra_args: Vec<String>,
+    /// Said ahead of a resumed turn whose permission mode differs from the
+    /// last one's (see [`mode_change_notice`]). A new conversation has no
+    /// earlier turn to correct, so it is dropped there.
+    pub mode_notice: Option<String>,
 }
 
 /// How long agy may wait in print mode before abandoning the turn.
@@ -88,6 +92,62 @@ const SHELL_RULES: &str = "[Shell Command Rules]
 - Before ending your turn, settle every background task with manage_task: wait for it, or kill it.
 [/Shell Command Rules]";
 
+/// A mode as the model is told about it: its name, and what it lets the model
+/// do when that is worth saying. `None` and `default` are the same mode.
+fn mode_terms(mode: Option<&str>) -> (String, Option<&'static str>) {
+    let mode = mode
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(HOST_DEFAULT_MODE);
+    match mode.to_ascii_lowercase().as_str() {
+        FULL_AUTO_SENTINEL => (
+            "full auto".to_owned(),
+            Some(
+                "Edit files and run commands as the user asks; nothing waits for approval, and the \
+                 read-only limits of plan mode no longer apply.",
+            ),
+        ),
+        "plan" => (
+            "plan mode (read-only)".to_owned(),
+            Some("Research and plan only: do not edit files or run commands that change anything."),
+        ),
+        "accept-edits" => (
+            "accept edits".to_owned(),
+            Some("File edits go through unasked; commands that change anything wait for the user's approval."),
+        ),
+        HOST_DEFAULT_MODE => (
+            "default".to_owned(),
+            Some("You may edit files and run commands as the user asks; each change waits for the user's approval."),
+        ),
+        other => (other.to_owned(), None),
+    }
+}
+
+/// What to tell the model when a turn runs under another permission mode than
+/// the one before it, or `None` when the mode is unchanged.
+///
+/// agy carries a resumed conversation's history but is told nothing when its
+/// mode changes, and its replies from plan mode ("I am in read-only mode") keep
+/// it from editing anything after the user has switched to full auto.
+pub(crate) fn mode_change_notice(from: Option<&str>, to: Option<&str>) -> Option<String> {
+    let (from, _) = mode_terms(from);
+    let (to, rule) = mode_terms(to);
+    if from == to {
+        return None;
+    }
+    let mut notice = format!(
+        "[Permission Mode Changed]\nThe user switched this conversation from {from} to {to}. This holds from \
+         this message on and overrides anything said earlier in this conversation about what you may do, \
+         your own earlier replies included."
+    );
+    if let Some(rule) = rule {
+        notice.push('\n');
+        notice.push_str(rule);
+    }
+    notice.push_str("\n[/Permission Mode Changed]");
+    Some(notice)
+}
+
 fn non_blank(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -104,7 +164,10 @@ pub(crate) fn build_argv(input: &ArgvInput) -> Vec<String> {
         ) {
             (Some(prefix), None) => format!("{prefix}\n\n{SHELL_RULES}\n\n{}", input.prompt),
             (None, None) => format!("{SHELL_RULES}\n\n{}", input.prompt),
-            (_, Some(_)) => input.prompt.clone(),
+            (_, Some(_)) => match non_blank(&input.mode_notice) {
+                Some(notice) => format!("{notice}\n\n{}", input.prompt),
+                None => input.prompt.clone(),
+            },
         },
     );
     a.push("--output-format".into());
@@ -168,7 +231,41 @@ mod tests {
             mode: None,
             injected_prefix: None,
             extra_args: Vec::new(),
+            mode_notice: None,
         }
+    }
+
+    #[test]
+    fn switching_from_plan_to_full_auto_tells_the_model_it_may_now_change_things() {
+        let notice = mode_change_notice(Some("plan"), Some("yolo")).expect("notice");
+        assert!(notice.starts_with("[Permission Mode Changed]"), "{notice}");
+        assert!(notice.contains("from plan mode (read-only) to full auto"), "{notice}");
+        assert!(notice.contains("no longer apply"), "{notice}");
+        let back = mode_change_notice(Some("yolo"), Some("plan")).expect("notice");
+        assert!(back.contains("do not edit files"), "{back}");
+    }
+
+    #[test]
+    fn an_unchanged_mode_says_nothing() {
+        assert_eq!(mode_change_notice(Some("yolo"), Some("yolo")), None);
+        assert_eq!(mode_change_notice(Some("plan"), Some("PLAN")), None);
+        // No mode is agy's default.
+        assert_eq!(mode_change_notice(None, Some("default")), None);
+    }
+
+    #[test]
+    fn the_notice_leads_a_resumed_turn_only() {
+        let mut input = base();
+        input.mode_notice = Some("[Permission Mode Changed]\nx\n[/Permission Mode Changed]".into());
+        input.resume_conversation_id = Some("conv-1".into());
+        let prompt = flag_value(&build_argv(&input), "-p").unwrap().to_owned();
+        assert!(prompt.starts_with("[Permission Mode Changed]"), "{prompt}");
+        assert!(prompt.ends_with("hello"), "{prompt}");
+
+        // A new conversation has no earlier turn to correct.
+        input.resume_conversation_id = None;
+        let prompt = flag_value(&build_argv(&input), "-p").unwrap().to_owned();
+        assert!(!prompt.contains("[Permission Mode Changed]"), "{prompt}");
     }
 
     /// agy spawns a fresh `-p` per turn and resumes with `--conversation`, so the

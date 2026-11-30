@@ -276,11 +276,13 @@ impl BackendConnection for AntigravityConnection {
         let slash_commands = skill_commands_from_dirs(&config.init.skill_dirs);
 
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let told_mode = Arc::new(std::sync::Mutex::new(config.mode.clone()));
         let backend = Arc::new(AntigravitySessionBackend {
             session_id,
             slash_commands,
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode,
             model_override: Arc::new(std::sync::RwLock::new(None)),
             config,
             spawner: Arc::clone(&self.spawner),
@@ -329,6 +331,9 @@ pub struct AntigravitySessionBackend {
     models: Arc<std::sync::RwLock<Vec<ModelInfo>>>,
     /// Mode chosen at runtime, overriding the create-time seed.
     mode_override: Arc<std::sync::RwLock<Option<String>>>,
+    /// The mode the model last ran a turn under (the seed until the first
+    /// turn), so a turn under another one tells it what changed.
+    told_mode: Arc<std::sync::Mutex<Option<String>>>,
     /// Model chosen at runtime, overriding the create-time seed.
     model_override: Arc<std::sync::RwLock<Option<String>>>,
     config: SessionConfig,
@@ -634,6 +639,14 @@ impl AntigravitySessionBackend {
         !self.in_flight.load(Ordering::SeqCst) || self.turn_started_hooked.load(Ordering::SeqCst)
     }
 
+    /// What to tell the model before a turn under `mode`, when that is not the
+    /// mode it last ran under; records `mode` as the one it now knows.
+    fn take_mode_notice(&self, mode: Option<&str>) -> Option<String> {
+        let mut told = self.told_mode.lock().ok()?;
+        let before = std::mem::replace(&mut *told, mode.map(str::to_owned));
+        super::argv::mode_change_notice(before.as_deref(), mode)
+    }
+
     /// Whether this session currently runs without approval prompts.
     fn is_full_auto(&self) -> bool {
         self.effective_mode()
@@ -693,12 +706,14 @@ impl AntigravitySessionBackend {
         if let Ok(mut background) = self.background.lock() {
             background.clear();
         }
+        let mode = self.effective_mode();
         let input = ArgvInput {
             prompt: Self::prompt_text(&content),
             resume_conversation_id: self.anchor.lock().await.clone(),
             workspace: self.config.cwd.clone(),
             model: self.effective_model(),
-            mode: self.effective_mode(),
+            mode_notice: self.take_mode_notice(mode.as_deref()),
+            mode,
             // agy has no prompt pipeline of its own, so the composed rules block
             // rides in through `init.preset_context` and `build_argv` prepends it
             // on the first invocation only. Before this, the backend read nothing
@@ -1465,6 +1480,7 @@ mod tests {
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             config: config("/w"),
             spawner: Arc::new(FakeSpawner::new()),
@@ -1768,6 +1784,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             config: cfg,
@@ -2101,6 +2118,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             config: cfg,
@@ -2123,6 +2141,19 @@ mod tests {
         assert_eq!(b.effective_mode().as_deref(), Some("default"));
         *b.mode_override.write().unwrap() = Some("plan".to_owned());
         assert_eq!(b.effective_mode().as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn the_first_turn_after_a_switch_is_told_of_it_once() {
+        let b = backend_with_models(&[], None);
+        *b.told_mode.lock().unwrap() = Some("plan".to_owned());
+        let notice = b.take_mode_notice(Some("yolo")).expect("a switch is announced");
+        assert!(notice.contains("full auto"), "{notice}");
+        assert_eq!(
+            b.take_mode_notice(Some("yolo")),
+            None,
+            "the next turn has nothing new to hear"
+        );
     }
 
     #[tokio::test]
@@ -2176,6 +2207,7 @@ mod tests {
             }])),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             config: SessionConfig {
                 cwd: Some("/w".into()),
@@ -2221,6 +2253,7 @@ mod tests {
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             config: SessionConfig {
                 cwd: Some("/w".into()),
@@ -2366,6 +2399,7 @@ mod tests {
             session_id: "s1".into(),
             slash_commands: Vec::new(),
             mode_override: Arc::new(std::sync::RwLock::new(None)),
+            told_mode: Arc::default(),
             model_override: Arc::new(std::sync::RwLock::new(None)),
             models: Arc::new(std::sync::RwLock::new(
                 models
