@@ -1027,6 +1027,9 @@ impl CronService {
             }
         };
         let run_conversation = prepared.conversation_id.clone();
+        self.executor
+            .close_interrupted_runs(&job, scheduled_at, &run_conversation)
+            .await;
         let mut execution_job = job;
         if let Err(err) = self
             .bind_materialized_existing_conversation_if_needed(&mut execution_job, &prepared.conversation_id)

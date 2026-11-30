@@ -25,7 +25,7 @@ use crate::prompt::{
     build_existing_conversation_prompt, build_new_conversation_prompt_with_skill_suggest,
     build_new_conversation_with_skill_prompt,
 };
-use crate::run_archive::archive_stale_runs;
+use crate::run_archive::{Rerun, archive_stale_runs, close_interrupted_runs};
 use crate::skill_file::{cron_skill_name, read_skill_content, write_raw_skill_file, write_skill_file};
 use crate::skill_suggest::SkillSuggestDetector;
 use crate::types::{CronJob, ExecutionMode};
@@ -142,6 +142,9 @@ pub struct JobExecutor {
     agent_registry: Arc<AgentRegistry>,
     skill_suggest_detector: SkillSuggestDetector,
     transient_retry_delays_ms: Vec<u64>,
+    /// When this backend started; a run conversation made before then and
+    /// never finished was cut short by a restart.
+    started_at: i64,
 }
 
 impl JobExecutor {
@@ -168,6 +171,7 @@ impl JobExecutor {
             agent_registry,
             skill_suggest_detector,
             transient_retry_delays_ms: TRANSIENT_RETRY_DELAYS_MS.to_vec(),
+            started_at: now_ms(),
         }
     }
 
@@ -467,6 +471,34 @@ impl JobExecutor {
 
     pub fn is_conversation_claimed(&self, conversation_id: &str) -> bool {
         self.conversation_service.runtime_state().is_claimed(conversation_id)
+    }
+
+    /// Closes the conversation an earlier backend started for this
+    /// occurrence of `job` before it stopped, now that the run goes on in
+    /// `conversation_id`. Only a job that starts a conversation per run
+    /// leaves one behind.
+    pub(crate) async fn close_interrupted_runs(&self, job: &CronJob, scheduled_at: i64, conversation_id: &str) {
+        if job.execution_mode != ExecutionMode::NewConversation {
+            return;
+        }
+        let user_id = match self.resolve_conversation_owner_user_id(job).await {
+            Ok(user_id) => user_id,
+            Err(error) => {
+                warn!(job_id = %job.id, error = %error, "Resolving the owner of an interrupted cron run failed");
+                return;
+            }
+        };
+        let rerun = Rerun {
+            job_id: &job.id,
+            own_conversation_id: &job.conversation_id,
+            conversation_id,
+            scheduled_at,
+            backend_started_at: self.started_at,
+        };
+        close_interrupted_runs(self.conversation_repo.as_ref(), &user_id, &rerun, |id| {
+            self.is_conversation_claimed(id)
+        })
+        .await;
     }
 
     pub async fn get_conversation_row(
