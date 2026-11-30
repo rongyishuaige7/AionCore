@@ -72,6 +72,22 @@ pub(crate) struct ArgvInput {
 /// 1.1.9 (an unparseable value is a hard flag error).
 const PRINT_TIMEOUT: &str = "1h";
 
+/// How to use `run_command` without stalling the turn, given to every new agy
+/// conversation ahead of the first prompt.
+///
+/// agy moves a command that outlives `WaitMsBeforeAsync` (at most 10 s) to a
+/// background task and holds back every later step of its stream until that
+/// task ends, so one slow command freezes everything the user can see. Five
+/// days of history (2026-11) traced those stalls to whole-home `find`s and
+/// recursive globs, and to turns ended with the task still running.
+const SHELL_RULES: &str = "[Shell Command Rules]
+- run_command sends a command that runs past its wait to the background, and nothing you do after it reaches the user until it ends. Keep commands quick.
+- Never scan the whole home directory or a mounted volume (`find ~`, `find /Users/<name>`, recursive globs from `~` or `/Volumes`). Search a specific project path, use `mdfind`, or bound depth with `-maxdepth`.
+- Put a limit on anything that may be slow: `timeout 60 <command>`.
+- Start work that takes more than a few minutes detached (`nohup <command> > <log file> 2>&1 &`) and tell the user where the log is.
+- Before ending your turn, settle every background task with manage_task: wait for it, or kill it.
+[/Shell Command Rules]";
+
 fn non_blank(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -86,8 +102,9 @@ pub(crate) fn build_argv(input: &ArgvInput) -> Vec<String> {
             non_blank(&input.injected_prefix),
             non_blank(&input.resume_conversation_id),
         ) {
-            (Some(prefix), None) => format!("{prefix}\n\n{}", input.prompt),
-            _ => input.prompt.clone(),
+            (Some(prefix), None) => format!("{prefix}\n\n{SHELL_RULES}\n\n{}", input.prompt),
+            (None, None) => format!("{SHELL_RULES}\n\n{}", input.prompt),
+            (_, Some(_)) => input.prompt.clone(),
         },
     );
     a.push("--output-format".into());
@@ -183,6 +200,27 @@ mod tests {
     fn a_blank_prefix_is_treated_as_absent() {
         let mut input = base();
         input.injected_prefix = Some("   \n".into());
+        assert_eq!(
+            flag_value(&build_argv(&input), "-p").unwrap(),
+            format!("{SHELL_RULES}\n\nhello")
+        );
+    }
+
+    /// Every new conversation learns how run_command can stall it, assistant
+    /// rules or not; a resumed one already has it in agy's history.
+    #[test]
+    fn a_new_conversation_gets_the_shell_rules_once() {
+        let mut input = base();
+        let prompt = flag_value(&build_argv(&input), "-p").unwrap().to_owned();
+        assert!(prompt.starts_with("[Shell Command Rules]"), "{prompt}");
+        assert!(prompt.ends_with("\n\nhello"), "{prompt}");
+
+        input.injected_prefix = Some("[Assistant Rules]\nrules\n[/Assistant Rules]".into());
+        let prompt = flag_value(&build_argv(&input), "-p").unwrap().to_owned();
+        assert!(prompt.starts_with("[Assistant Rules]"), "{prompt}");
+        assert!(prompt.contains(SHELL_RULES));
+
+        input.resume_conversation_id = Some("conv-1".into());
         assert_eq!(flag_value(&build_argv(&input), "-p").unwrap(), "hello");
     }
 
@@ -210,8 +248,7 @@ mod tests {
     #[test]
     fn fresh_turn_uses_print_and_stream_json() {
         let a = build_argv(&base());
-        assert!(a.contains(&"-p".to_string()));
-        assert!(a.contains(&"hello".to_string()));
+        assert!(flag_value(&a, "-p").is_some_and(|p| p.ends_with("hello")));
         assert_eq!(flag_value(&a, "--output-format"), Some("stream-json"));
         assert!(!a.contains(&"--conversation".to_string()));
         assert!(
