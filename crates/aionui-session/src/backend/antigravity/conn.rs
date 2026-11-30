@@ -43,7 +43,7 @@ use crate::capability::{
     BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModelInfo, PromptAcceptedSource, SignalSet,
     SlashCommandInfo,
 };
-use crate::event::{LocalizedText, NoticeLevel, PermissionKind, SessionEvent, TurnOutcome};
+use crate::event::{CancelReason, LocalizedText, NoticeLevel, PermissionKind, SessionEvent, TurnOutcome};
 
 /// The literal placeholder AionUi's team-creation flow persisted as a member's
 /// model when an assistant had no concrete model (AionUi
@@ -291,6 +291,7 @@ impl BackendConnection for AntigravityConnection {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -388,6 +389,11 @@ pub struct AntigravitySessionBackend {
     /// The current turn's `run_command` steps still waiting for their DONE,
     /// i.e. the ones agy moved to the background. Read by the `Stop` hook.
     background: Arc<std::sync::Mutex<BackgroundCommands>>,
+    /// The turn the user cancelled, so its reader ends it as cancelled. agy
+    /// dies by SIGKILL and its stderr then holds whatever it last logged
+    /// ("root agent idle; waiting up to 1h…"), which is not an error the user
+    /// should be shown for a stop they asked for.
+    cancelled_turn: Arc<AtomicU64>,
 }
 
 struct PendingPermission {
@@ -756,6 +762,7 @@ impl AntigravitySessionBackend {
         let anchor = Arc::clone(&self.anchor);
         let current = Arc::clone(&self.current);
         let background = Arc::clone(&self.background);
+        let cancelled_turn = Arc::clone(&self.cancelled_turn);
 
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -866,10 +873,19 @@ impl AntigravitySessionBackend {
             if !saw_terminal {
                 let exit = proc.wait_for_exit().await;
                 let ok = exit.map(|s| s.success()).unwrap_or(false);
-                let _ = event_tx.send(SessionEnvelope {
-                    session_id: session_id.clone(),
-                    turn_gen,
-                    event: SessionEvent::TurnResult {
+                let cancelled = cancelled_turn.load(Ordering::SeqCst) == turn_gen;
+                let event = if cancelled {
+                    SessionEvent::TurnResult {
+                        is_error: false,
+                        api_error_status: None,
+                        result_text: String::new(),
+                        epoch: 0,
+                        outcome: TurnOutcome::Cancelled {
+                            reason: CancelReason::UserCancel,
+                        },
+                    }
+                } else {
+                    SessionEvent::TurnResult {
                         is_error: !ok,
                         api_error_status: None,
                         result_text: if ok {
@@ -879,7 +895,12 @@ impl AntigravitySessionBackend {
                         },
                         epoch: 0,
                         outcome: if ok { TurnOutcome::EndTurn } else { TurnOutcome::Failed },
-                    },
+                    }
+                };
+                let _ = event_tx.send(SessionEnvelope {
+                    session_id: session_id.clone(),
+                    turn_gen,
+                    event,
                 });
             }
             // The turn owns no process any more; leaving a dead handle here
@@ -987,6 +1008,8 @@ impl SessionBackend for AntigravitySessionBackend {
                 if matches!(target, CancelTarget::Tool { .. }) {
                     return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
                 }
+                self.cancelled_turn
+                    .store(self.turn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
                 self.terminate().await;
                 // The user asked to stop — running what they queued afterwards
                 // would be the opposite of what they meant.
@@ -1378,8 +1401,8 @@ mod tests {
 
         let spec = spawner.last_command().await.expect("recorded");
         assert_eq!(spec.command, std::path::PathBuf::from("agy"));
-        assert!(spec.args.contains(&"-p".to_string()));
-        assert!(spec.args.contains(&"hello".to_string()));
+        let prompt = spec.args.windows(2).find(|w| w[0] == "-p").map(|w| w[1].as_str());
+        assert!(prompt.is_some_and(|p| p.ends_with("hello")), "{prompt:?}");
         assert!(spec.args.contains(&"--dangerously-skip-permissions".to_string()));
         assert_eq!(spec.cwd.as_deref(), Some("/w"));
         assert_eq!(
@@ -1452,6 +1475,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -1755,6 +1779,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2087,6 +2112,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2165,6 +2191,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2208,6 +2235,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -2359,6 +2387,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             always_allowed_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             background: Arc::default(),
+            cancelled_turn: Arc::default(),
             permission_seq: AtomicU64::new(0),
             weak_self: std::sync::OnceLock::new(),
             in_flight: Arc::new(AtomicBool::new(false)),

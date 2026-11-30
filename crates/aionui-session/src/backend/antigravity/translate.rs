@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use super::wire::{AgyEvent, AgyState, AgyStepType, AgyStepUpdate, AgySubagent, AgyUsage};
-use super::{CODE_DISCONNECTED_AFTER_REPLY, CODE_STEPS_FAILED};
+use super::{CODE_DISCONNECTED_AFTER_REPLY, CODE_STEPS_FAILED, CODE_TURN_TIME_LIMIT};
 use crate::event::{
     CancelReason, LocalizedText, NoticeLevel, SessionEvent, ToolResultContent, TurnOutcome, UsageBreakdown,
 };
@@ -35,6 +35,30 @@ pub(crate) fn explain_turn_error(raw: &str) -> String {
         );
     }
     raw.to_owned()
+}
+
+/// The limit agy names when its `--print-timeout` ended the turn, shortened
+/// (`1h0m0s` -> `1h`), or `None` for any other error.
+///
+/// agy words it three ways (agy 1.5.16): "print timeout after 1h0m0s with the
+/// turn still in progress; the response is partial", "… while the agent was
+/// waiting on N background task(s); the response may be incomplete", and
+/// either one followed by "; terminated <conversation>/task-<n> (<command>,
+/// running <time>)" for the background command it stopped. None of it is the
+/// model provider timing out, which is what a bare "timeout" reads as.
+fn print_timeout_limit(raw: &str) -> Option<String> {
+    let (_, rest) = raw.split_once("print timeout after ")?;
+    let limit = rest.split(|c: char| c.is_whitespace() || c == ';').next()?;
+    let mut short = limit;
+    for zero in ["0s", "0m"] {
+        if short.len() > zero.len() && short.ends_with(zero) {
+            let trimmed = &short[..short.len() - zero.len()];
+            if trimmed.ends_with(|c: char| c.is_ascii_alphabetic()) {
+                short = trimmed;
+            }
+        }
+    }
+    (!short.is_empty()).then(|| short.to_owned())
 }
 
 /// Whether agy's terminal error is its connection to the model service
@@ -137,16 +161,23 @@ impl Translator {
                     && status != "SUCCESS"
                     && status != "INTERRUPTED"
                     && r.error.as_deref().is_some_and(is_connection_drop);
-                let is_error = status != "SUCCESS" && !dropped_after_reply;
+                // agy's own turn limit, not a failure of the model: what it did
+                // until then is delivered, and replaying the turn would only
+                // run into the same limit an hour later.
+                let time_limit = (status != "SUCCESS" && status != "INTERRUPTED")
+                    .then(|| r.error.as_deref().and_then(print_timeout_limit))
+                    .flatten();
+                let is_error = status != "SUCCESS" && !dropped_after_reply && time_limit.is_none();
                 let outcome = match status.as_str() {
                     "SUCCESS" => TurnOutcome::EndTurn,
-                    _ if dropped_after_reply => TurnOutcome::EndTurn,
+                    _ if dropped_after_reply || time_limit.is_some() => TurnOutcome::EndTurn,
                     "INTERRUPTED" => TurnOutcome::Cancelled {
                         reason: CancelReason::UserCancel,
                     },
                     _ => TurnOutcome::Failed,
                 };
                 let dropped_detail = if dropped_after_reply { r.error.clone() } else { None };
+                let time_limit_detail = time_limit.as_ref().and(r.error.clone());
                 // On failure agy puts the reason in `error`, not `response`.
                 let result_text = if is_error {
                     explain_turn_error(&r.error.unwrap_or(r.response))
@@ -170,6 +201,21 @@ impl Translator {
                              The reply is complete; the turn is not counted as failed."
                         ),
                         localized: Some(LocalizedText::new(CODE_DISCONNECTED_AFTER_REPLY).with("detail", detail)),
+                        supersedes_key: None,
+                    });
+                }
+                if let (Some(limit), Some(detail)) = (time_limit, time_limit_detail) {
+                    out.push(SessionEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        message: format!(
+                            "agy ended this turn at its {limit} limit and stopped any background command still \
+                             running. What it did until then is shown above. (agy: {detail})"
+                        ),
+                        localized: Some(
+                            LocalizedText::new(CODE_TURN_TIME_LIMIT)
+                                .with("limit", limit)
+                                .with("detail", detail),
+                        ),
                         supersedes_key: None,
                     });
                 }
@@ -1058,6 +1104,56 @@ mod tests {
             notice_at < result_at,
             "a notice after the terminal is discarded by the relay, got notice@{notice_at} result@{result_at}"
         );
+    }
+
+    #[test]
+    fn agys_own_turn_limit_ends_the_turn_with_a_notice_not_a_provider_timeout() {
+        let (_, evs) = tr(&[
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"ERROR","response":"partial","error":"print timeout after 1h0m0s while the agent was waiting on 1 background task(s); the response may be incomplete; terminated c1/task-46 (find / -name x, running 59m58s)"}}"#,
+        ]);
+        let notice = evs.iter().find_map(|e| match e {
+            SessionEvent::Notice { localized, .. } => localized.clone(),
+            _ => None,
+        });
+        let notice = notice.expect("the limit is explained");
+        assert_eq!(notice.code, CODE_TURN_TIME_LIMIT);
+        assert_eq!(notice.params["limit"], "1h");
+        match evs.last() {
+            Some(SessionEvent::TurnResult {
+                is_error,
+                result_text,
+                outcome,
+                ..
+            }) => {
+                assert!(!is_error);
+                assert_eq!(result_text, "partial");
+                assert_eq!(*outcome, TurnOutcome::EndTurn);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn turn_limits_are_read_from_each_of_agys_wordings() {
+        assert_eq!(
+            print_timeout_limit("print timeout after 1h0m0s with the turn still in progress; the response is partial")
+                .as_deref(),
+            Some("1h")
+        );
+        assert_eq!(
+            print_timeout_limit("print timeout after 5m0s while the agent was waiting on background task(s)")
+                .as_deref(),
+            Some("5m")
+        );
+        assert_eq!(
+            print_timeout_limit("print timeout after 1h30m0s with the turn").as_deref(),
+            Some("1h30m")
+        );
+        assert_eq!(
+            print_timeout_limit("print timeout after 30s with the turn").as_deref(),
+            Some("30s")
+        );
+        assert_eq!(print_timeout_limit("upstream gateway timeout"), None);
     }
 
     #[test]

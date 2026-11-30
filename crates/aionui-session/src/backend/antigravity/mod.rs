@@ -21,6 +21,9 @@ pub(crate) const CODE_DISCONNECTED_AFTER_REPLY: &str = "ANTIGRAVITY_DISCONNECTED
 /// command to end before it shows anything", interpolating `{{command}}` and
 /// `{{count}}`.
 pub(crate) const CODE_WAITING_ON_BACKGROUND: &str = "ANTIGRAVITY_WAITING_ON_BACKGROUND";
+/// i18n key for "agy ended the turn at its time limit", interpolating
+/// `{{limit}}` and `{{detail}}` (agy's own line, naming any command it stopped).
+pub(crate) const CODE_TURN_TIME_LIMIT: &str = "ANTIGRAVITY_TURN_TIME_LIMIT";
 
 mod background;
 mod conn;
