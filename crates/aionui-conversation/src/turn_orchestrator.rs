@@ -498,6 +498,8 @@ impl ConversationTurnOrchestrator {
         let mut auto_retry_allowed = false;
         let mut auth_failure = false;
         let mut title_generator = None;
+        // The error the last attempt ended on, for the turn-ended hooks.
+        let mut final_terminal_error;
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
@@ -523,6 +525,7 @@ impl ConversationTurnOrchestrator {
                 Ok(result) => result,
                 Err(result) => {
                     final_error_message = result.error_message;
+                    final_terminal_error = None;
                     auto_retry_allowed = result.auto_retry_allowed
                         && !replayed
                         && runtime_state.lifecycle_for(&conv_id) == RuntimeLifecycleState::Active;
@@ -537,6 +540,7 @@ impl ConversationTurnOrchestrator {
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
                 final_error_message = None;
+                final_terminal_error = None;
                 if matches!(
                     attempt_result.outcome.terminal,
                     crate::stream_relay::RelayTerminal::Finish
@@ -561,6 +565,7 @@ impl ConversationTurnOrchestrator {
                 break false;
             }
             final_error_message = turn_attempt_error_message(&attempt_result.summary);
+            final_terminal_error = attempt_result.outcome.attempt.terminal_error.clone();
             if replayed {
                 warn!(
                     conversation_id = %conv_id,
@@ -685,6 +690,9 @@ impl ConversationTurnOrchestrator {
         // quiet, on its own engine: no title runner of this turn is needed.
         if !was_deleting {
             self.service.schedule_keeper_debrief(&input.user_id, &conv_id);
+            self.service
+                .notify_turn_ended(&input.user_id, &conv_id, final_terminal_error.as_ref())
+                .await;
         }
 
         // Completion updates activity recency. Snapshot only after that write,

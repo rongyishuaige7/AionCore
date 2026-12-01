@@ -65,6 +65,8 @@ pub struct AppServices {
     pub task_manager_delete_hook: Option<Arc<dyn OnConversationDelete>>,
     pub agent_registry: Arc<AgentRegistry>,
     pub conversation_repo: Arc<dyn IConversationRepository>,
+    /// Resumes conversations held up by a spent subscription window.
+    pub(crate) quota_resume: Arc<crate::quota_resume::QuotaResume>,
     pub acp_session_sync: Arc<AcpSessionSyncService>,
     /// Raw storage-encryption secret string, used to derive the AES-256-GCM
     /// key for at-rest credentials. Decoupled from the JWT signing secret held
@@ -136,6 +138,14 @@ impl AppServices {
             project_service: self.project_service.clone(),
             user_order_store: self.user_order_store.clone(),
         });
+        self.quota_resume = crate::quota_resume::QuotaResume::new(
+            &self.data_dir,
+            self.conversation_service.clone(),
+            self.conversation_repo.clone(),
+            self.worker_task_manager.clone(),
+            self.conversation_runtime_state.clone(),
+            self.event_bus.clone(),
+        );
         self
     }
 
@@ -425,6 +435,15 @@ impl AppServices {
         conversation_service
             .with_turn_cancelled_hook(Arc::new(QueueClearingCancelHook::new(session_message_queue.clone())));
 
+        let quota_resume = crate::quota_resume::QuotaResume::new(
+            &data_dir,
+            conversation_service.clone(),
+            conversation_repo.clone(),
+            worker_task_manager.clone(),
+            conversation_runtime_state.clone(),
+            event_bus.clone(),
+        );
+
         let role_service = Arc::new(aionui_role::RoleService::new(data_dir.join("roles")));
 
         Ok(Self {
@@ -450,6 +469,7 @@ impl AppServices {
             task_manager_delete_hook: Some(task_manager_delete_hook),
             agent_registry,
             conversation_repo,
+            quota_resume,
             acp_session_sync: acp_agent_service,
             encryption_secret_raw: encryption_secret,
             data_dir,

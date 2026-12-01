@@ -178,6 +178,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         None => fs_router,
     };
     let ws_state = build_ws_state(services, inbound_router);
+    services.quota_resume.spawn_timer();
     let router = create_router_with_all_state(services, states, ws_state);
     tracing::info!(
         elapsed_ms = boot.elapsed().as_millis(),
@@ -415,6 +416,9 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         task_manager: services.worker_task_manager.clone(),
     })
     .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
+    // Sending "继续" once a spent subscription window resets.
+    let quota_resume_authenticated = crate::quota_resume::quota_resume_routes(services.quota_resume.clone())
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: route groups built");
 
     // Antigravity permission hook callback. Deliberately NOT behind
@@ -453,7 +457,8 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         .merge(shell_authenticated)
         .merge(assistant_authenticated)
         .merge(session_message_authenticated)
-        .merge(relocation_authenticated);
+        .merge(relocation_authenticated)
+        .merge(quota_resume_authenticated);
 
     // Conditionally merge WeChat login SSE route (feature-gated)
     #[cfg(feature = "weixin")]

@@ -6,6 +6,7 @@
 //! submodules. All logic lives in the modules below.
 
 mod config;
+mod quota_resume;
 mod relocation;
 mod router;
 mod services;

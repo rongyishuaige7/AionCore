@@ -30,7 +30,7 @@ use aionui_api_types::{
     UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
     assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
-use aionui_api_types::{ChatFileRef, SessionRef};
+use aionui_api_types::{AgentStreamErrorData, ChatFileRef, SessionRef};
 use aionui_common::{
     AgentKillReason, AgentType, ConversationSource, ConversationStatus, ErrorChain, MessageType, OnConversationDelete,
     OnConversationTurnCancelled, PaginatedResult, ProviderWithModel, TurnCancelCause, WorkspacePathValidationError,
@@ -146,6 +146,19 @@ pub(crate) struct AssistantSnapshotDefaultModes {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AssistantSnapshotRules {
     pub(crate) content: String,
+}
+
+/// Notified when a turn has ended, whatever its outcome, once the
+/// conversation is free to take another one.
+///
+/// `error` is the error that ended the turn, when one did. Lets an upper-layer
+/// crate notice a turn that ran into a spent subscription window, and that a
+/// conversation has moved on since. Not fired for a conversation being
+/// deleted. Hooks run sequentially in registration order and must log their
+/// own failures.
+#[async_trait::async_trait]
+pub trait OnConversationTurnEnded: Send + Sync {
+    async fn on_turn_ended(&self, user_id: &str, conversation_id: &str, error: Option<&AgentStreamErrorData>);
 }
 
 /// Gives a conversation the user starts with a resident role that role's
@@ -585,6 +598,8 @@ pub struct ConversationService {
     /// services can drop work aimed at this conversation. See
     /// `OnConversationTurnCancelled` for why only some branches fire.
     turn_cancelled_hooks: Arc<RwLock<Vec<Arc<dyn OnConversationTurnCancelled>>>>,
+    /// Hooks invoked after every turn ends. See `OnConversationTurnEnded`.
+    turn_ended_hooks: Arc<RwLock<Vec<Arc<dyn OnConversationTurnEnded>>>>,
     mcp_server_repo: Arc<RwLock<Option<Arc<dyn IMcpServerRepository>>>>,
     assistant_definition_repo: Arc<RwLock<Option<Arc<dyn IAssistantDefinitionRepository>>>>,
     assistant_state_repo: Arc<RwLock<Option<Arc<dyn IAssistantOverlayRepository>>>>,
@@ -688,6 +703,7 @@ impl ConversationService {
             task_manager,
             delete_hooks: Arc::new(RwLock::new(Vec::new())),
             turn_cancelled_hooks: Arc::new(RwLock::new(Vec::new())),
+            turn_ended_hooks: Arc::new(RwLock::new(Vec::new())),
             mcp_server_repo: Arc::new(RwLock::new(None)),
             assistant_definition_repo: Arc::new(RwLock::new(None)),
             assistant_state_repo: Arc::new(RwLock::new(None)),
@@ -1213,6 +1229,30 @@ impl ConversationService {
             .unwrap_or_default();
         for hook in hooks {
             hook.on_turn_cancelled(user_id, conversation_id, turn_id, cause).await;
+        }
+    }
+
+    /// Register a hook notified after every turn ends.
+    pub fn with_turn_ended_hook(&self, hook: Arc<dyn OnConversationTurnEnded>) {
+        if let Ok(mut guard) = self.turn_ended_hooks.write() {
+            guard.push(hook);
+        }
+    }
+
+    /// Same snapshot-then-await pattern as `notify_turn_cancelled`.
+    pub(crate) async fn notify_turn_ended(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        error: Option<&AgentStreamErrorData>,
+    ) {
+        let hooks: Vec<Arc<dyn OnConversationTurnEnded>> = self
+            .turn_ended_hooks
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook.on_turn_ended(user_id, conversation_id, error).await;
         }
     }
 

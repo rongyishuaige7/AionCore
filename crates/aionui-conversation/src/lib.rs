@@ -53,7 +53,7 @@ pub use service::is_temp_session_workspace;
 pub use service::{
     ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStarted,
     ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationKeeperBrief, ConversationRolePort,
-    ConversationService, KeeperDebriefInput,
+    ConversationService, KeeperDebriefInput, OnConversationTurnEnded,
 };
 pub use state::ConversationRouterState;
 pub use turn_orchestrator::ASK_FIRST_RUNTIME_MODE;
