@@ -1867,6 +1867,7 @@ async fn reader_task(
                                     .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                                     .unwrap_or("codex reported a fatal error")
                                     .to_string();
+                                let message = mark_usage_limit(params.get("error"), message);
                                 tracing::warn!(
                                     conversation_id = %session_id,
                                     turn_gen = cur,
@@ -3773,6 +3774,23 @@ fn synth_clean_terminal() -> SessionEvent {
 /// only exists so a hypothetical unfollowed systemError cannot hang the FSM.
 const SYSTEM_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Codex tags a spent subscription window `codexErrorInfo: "usageLimitExceeded"`
+/// and words it "You've hit your usage limit. … try again at 1:44 PM."; the
+/// error classifier reads the words, so a message that lacks them is prefixed.
+/// The wording is logged once per hit: its reset time is what the card shows.
+fn mark_usage_limit(error: Option<&Value>, message: String) -> String {
+    let info = error.and_then(|e| e.get("codexErrorInfo")).and_then(Value::as_str);
+    if info != Some("usageLimitExceeded") {
+        return message;
+    }
+    tracing::info!(message = %message.chars().take(400).collect::<String>(), "codex usage limit reached");
+    if message.to_ascii_lowercase().contains("usage limit") {
+        message
+    } else {
+        format!("Usage limit reached: {message}")
+    }
+}
+
 fn synth_error_terminal(message: String) -> SessionEvent {
     SessionEvent::TurnResult {
         is_error: true,
@@ -3894,6 +3912,11 @@ fn map_turn_completed(params: &Value) -> SessionEvent {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let result_text = if result_text.is_empty() {
+        result_text
+    } else {
+        mark_usage_limit(error, result_text)
+    };
     // C-3 (correctness): httpStatusCode is NOT top-level on turn.error — it is
     // NESTED inside the externally-tagged `CodexErrorInfo` variant object on
     // `error.codexErrorInfo`, e.g. {"httpConnectionFailed":{"httpStatusCode":500}}
@@ -9943,5 +9966,33 @@ mod tests {
             "a late subscriber's first event is the replayed binding, got {:?}",
             first.event
         );
+    }
+
+    #[test]
+    fn a_usage_limit_turn_keeps_words_the_classifier_reads() {
+        let failed = |message: &str| {
+            map_turn_completed(&json!({"turn": {"status": "failed", "error": {
+                "message": message, "codexErrorInfo": "usageLimitExceeded"
+            }}}))
+        };
+        let SessionEvent::TurnResult {
+            result_text, is_error, ..
+        } = failed("You've hit your usage limit. Upgrade to Pro or try again at 1:44 PM.")
+        else {
+            panic!("expected a TurnResult");
+        };
+        assert!(is_error);
+        assert_eq!(
+            result_text,
+            "You've hit your usage limit. Upgrade to Pro or try again at 1:44 PM."
+        );
+
+        let SessionEvent::TurnResult { result_text, .. } = failed("Try again at 1:44 PM.") else {
+            panic!("expected a TurnResult");
+        };
+        assert_eq!(result_text, "Usage limit reached: Try again at 1:44 PM.");
+
+        let other = json!({"error": {"message": "boom", "codexErrorInfo": "other"}});
+        assert_eq!(mark_usage_limit(other.get("error"), "boom".into()), "boom");
     }
 }

@@ -932,7 +932,12 @@ impl StreamRelay {
 
             self.send_system_responses(&processed.system_responses);
             outcome.system_responses = processed.system_responses;
-        } else if let AgentStreamEvent::Error(data) = event {
+        }
+        // A spent usage window keeps its card even after a reply streamed: it
+        // carries the reset time the conversation waits for.
+        if let AgentStreamEvent::Error(data) = event
+            && (text.is_empty() || data.code == Some(AgentErrorCode::UserLlmProviderQuotaExhausted))
+        {
             self.adapter.persist_error_tip(data).await;
         }
 
@@ -1788,6 +1793,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_limit_after_streamed_text_still_stores_its_card() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Halfway through the fix".into(),
+        }))
+        .unwrap();
+        let mut limit = ErrorEventData::legacy(
+            "The subscription usage limit has been reached",
+            Some(AgentErrorCode::UserLlmProviderQuotaExhausted),
+        );
+        limit.params = Some([("resets_at_ms".to_owned(), "1795844640000".to_owned())].into());
+        tx.send(AgentStreamEvent::Error(limit)).unwrap();
+        relay.consume(rx).await;
+
+        let inserts = repo.take_inserts();
+        let tip = inserts
+            .iter()
+            .find(|row| row.r#type == "tips")
+            .expect("the limit card is stored");
+        assert_eq!(tip.status.as_deref(), Some("error"));
+        let content: serde_json::Value = serde_json::from_str(&tip.content).unwrap();
+        assert_eq!(content["error"]["code"], "USER_LLM_PROVIDER_QUOTA_EXHAUSTED");
+        assert_eq!(content["error"]["params"]["resets_at_ms"], "1795844640000");
+    }
+
+    #[tokio::test]
+    async fn other_errors_after_streamed_text_store_no_card() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus.clone(),
+        );
+        let rx = tx.subscribe();
+
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Halfway through the fix".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Error(ErrorEventData::legacy(
+            "Something went wrong",
+            None,
+        )))
+        .unwrap();
+        relay.consume(rx).await;
+
+        assert!(repo.take_inserts().iter().all(|row| row.r#type != "tips"));
+    }
+
+    #[tokio::test]
     async fn run_error_with_no_text_stores_tips_message() {
         let repo = Arc::new(RecordingRepo::new());
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
@@ -1899,6 +1971,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            params: None,
         }))
         .unwrap();
         drop(tx);
@@ -2000,6 +2073,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            params: None,
         }))
         .unwrap();
         drop(tx);
@@ -2055,6 +2129,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            params: None,
         }))
         .unwrap();
         drop(tx);
@@ -2110,6 +2185,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            params: None,
         }))
         .unwrap();
         drop(tx);

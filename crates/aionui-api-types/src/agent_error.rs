@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,9 @@ pub enum AgentErrorCode {
     UserLlmProviderInvalidToolSchema,
     UserLlmProviderContextTooLarge,
     UserLlmProviderRateLimited,
+    /// A subscription usage window (Claude Code's 5-hour or weekly limit, Codex's
+    /// usage limit) is spent: nothing gets through until it resets.
+    UserLlmProviderQuotaExhausted,
     UserLlmProviderTimeout,
     UserLlmProviderNetworkError,
     UserLlmProviderEmptyResponse,
@@ -122,6 +127,9 @@ pub struct AgentStreamErrorData {
     pub feedback_recommended: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<AgentErrorResolution>,
+    /// Values the error card fills in, e.g. a usage limit's `resets_at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<BTreeMap<String, String>>,
 }
 
 impl AgentStreamErrorData {
@@ -135,6 +143,7 @@ impl AgentStreamErrorData {
             retryable: None,
             feedback_recommended: None,
             resolution: None,
+            params: None,
         }
     }
 
@@ -156,7 +165,14 @@ impl AgentStreamErrorData {
             retryable: Some(retryable),
             feedback_recommended: Some(feedback_recommended),
             resolution,
+            params: None,
         }
+    }
+
+    /// The same error carrying `params`; an empty map leaves it without.
+    pub fn with_params(mut self, params: BTreeMap<String, String>) -> Self {
+        self.params = (!params.is_empty()).then_some(params);
+        self
     }
 }
 
@@ -255,6 +271,7 @@ mod tests {
             retryable: Some(false),
             feedback_recommended: Some(false),
             resolution: None,
+            params: None,
         };
 
         let json = serde_json::to_value(&payload).unwrap();
@@ -263,5 +280,31 @@ mod tests {
 
         let roundtrip: AgentStreamErrorData = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip.workspace_path.as_deref(), Some("/tmp/Archive "));
+    }
+
+    #[test]
+    fn quota_exhausted_carries_params() {
+        let payload = AgentStreamErrorData::classified(
+            "The subscription usage limit has been reached",
+            AgentErrorCode::UserLlmProviderQuotaExhausted,
+            AgentErrorOwnership::UserLlmProvider,
+            None,
+            false,
+            false,
+            None,
+        )
+        .with_params(BTreeMap::from([(
+            "resets_at_ms".to_owned(),
+            "1795579496000".to_owned(),
+        )]));
+
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["code"], "USER_LLM_PROVIDER_QUOTA_EXHAUSTED");
+        assert_eq!(json["params"]["resets_at_ms"], "1795579496000");
+        let roundtrip: AgentStreamErrorData = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, payload);
+
+        let bare = AgentStreamErrorData::legacy("x", None).with_params(BTreeMap::new());
+        assert!(serde_json::to_value(bare).unwrap().get("params").is_none());
     }
 }

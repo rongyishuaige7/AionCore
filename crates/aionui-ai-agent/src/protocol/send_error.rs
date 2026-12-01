@@ -4,6 +4,7 @@ use aionui_api_types::{
 };
 
 use super::error::{AcpError, is_unknown_session_message};
+use super::quota_limit::{is_quota_limit, quota_params};
 use crate::error::AgentError;
 
 const MAX_DETAIL_CHARS: usize = 1000;
@@ -31,7 +32,10 @@ struct ClassifiedError {
 
 impl ClassifiedError {
     fn into_send_error(self, detail: String) -> AgentSendError {
-        AgentSendError::new(
+        // Read before the detail is bounded: the reset can sit at the very end.
+        let params = (self.code == AgentErrorCode::UserLlmProviderQuotaExhausted)
+            .then(|| quota_params(&detail, aionui_common::now_ms()));
+        let mut err = AgentSendError::new(
             self.message,
             self.code,
             self.ownership,
@@ -40,7 +44,11 @@ impl ClassifiedError {
             self.feedback_recommended,
             self.resolution_kind
                 .and_then(|kind| resolution(kind, self.resolution_target)),
-        )
+        );
+        if let Some(params) = params {
+            err.stream_error = err.stream_error.with_params(params);
+        }
+        err
     }
 }
 
@@ -87,6 +95,7 @@ impl AgentSendError {
                         AgentErrorResolutionKind::StartNewSession,
                         Some(AgentErrorResolutionTarget::NewConversation),
                     )),
+                    params: None,
                 },
             },
             AgentError::Internal(_) => Self::new(
@@ -422,7 +431,8 @@ fn classify_acp_error(err: &AcpError) -> AgentSendError {
                 .into_iter()
                 .find_map(|text| {
                     let lower = text.to_ascii_lowercase();
-                    classify_agent_lifecycle(&lower)
+                    classify_quota_limit(&lower)
+                        .or_else(|| classify_agent_lifecycle(&lower))
                         .or_else(|| classify_provider_text(&lower))
                         .or_else(|| classify_aionui_state(&lower))
                         .map(|classification| (classification, text))
@@ -534,7 +544,8 @@ fn is_uninformative_acp_message(message: &str) -> bool {
 
 fn classify_upstream_detail(detail: &str) -> AgentSendError {
     let lower = detail.to_ascii_lowercase();
-    let classified = classify_agent_lifecycle(&lower)
+    let classified = classify_quota_limit(&lower)
+        .or_else(|| classify_agent_lifecycle(&lower))
         .or_else(|| classify_provider_text(&lower))
         .or_else(|| classify_aionui_state(&lower))
         .unwrap_or_else(unknown_upstream_classification);
@@ -668,20 +679,22 @@ fn classify_agent_lifecycle(lower: &str) -> Option<ClassifiedError> {
     None
 }
 
+/// A spent subscription window (see `quota_limit`). It comes first: Codex's
+/// notice names upgrades and URLs that other rules would misread, and no retry
+/// gets through before the reset.
+fn classify_quota_limit(lower: &str) -> Option<ClassifiedError> {
+    is_quota_limit(lower).then_some(ClassifiedError {
+        message: "The subscription usage limit has been reached",
+        code: AgentErrorCode::UserLlmProviderQuotaExhausted,
+        ownership: AgentErrorOwnership::UserLlmProvider,
+        retryable: false,
+        feedback_recommended: false,
+        resolution_kind: None,
+        resolution_target: None,
+    })
+}
+
 fn classify_provider_text(lower: &str) -> Option<ClassifiedError> {
-    // Observed in Claude Code's actual 2026-11-08 session-limit response.
-    // A subscription window cannot recover through immediate process retries.
-    if lower.contains("you've hit your session limit") {
-        return Some(ClassifiedError {
-            message: "The Claude Code subscription session limit has been reached",
-            code: AgentErrorCode::UserLlmProviderRateLimited,
-            ownership: AgentErrorOwnership::UserLlmProvider,
-            retryable: false,
-            feedback_recommended: false,
-            resolution_kind: None,
-            resolution_target: None,
-        });
-    }
     if contains_sso_expired_auth_signature(lower) {
         return Some(provider_error(
             "The model provider rejected the request",
@@ -1866,10 +1879,28 @@ mod tests {
     fn subscription_session_limit_preserves_reset_detail_without_immediate_retry() {
         let detail = "You've hit your session limit · resets 11am (America/New_York)";
         let err = AgentSendError::from_agent_error(AgentError::bad_gateway(detail));
-        assert_eq!(err.code(), Some(AgentErrorCode::UserLlmProviderRateLimited));
+        assert_eq!(err.code(), Some(AgentErrorCode::UserLlmProviderQuotaExhausted));
         assert_eq!(err.stream_error().retryable, Some(false));
         assert_eq!(err.stream_error().detail.as_deref(), Some(detail));
         assert_eq!(err.stream_error().resolution, None);
+        let params = err.stream_error().params.as_ref().expect("quota params");
+        assert_eq!(params.get("quota_window").map(String::as_str), Some("5h"));
+        assert!(params.get("resets_at_ms").is_some_and(|at| at.parse::<i64>().is_ok()));
+    }
+
+    #[test]
+    fn codex_usage_limit_is_a_spent_window_not_an_upstream_failure() {
+        let detail = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 1:44 PM.";
+        let err = AgentSendError::from_agent_error(AgentError::bad_gateway(detail));
+        assert_eq!(err.code(), Some(AgentErrorCode::UserLlmProviderQuotaExhausted));
+        assert_eq!(err.ownership(), Some(AgentErrorOwnership::UserLlmProvider));
+        assert_eq!(err.stream_error().retryable, Some(false));
+        let params = err.stream_error().params.as_ref().expect("quota params");
+        assert_eq!(params.get("reset_text").map(String::as_str), Some("1:44 PM"));
+
+        let rate = AgentSendError::from_agent_error(AgentError::bad_gateway("API error 429: Too Many Requests"));
+        assert_eq!(rate.code(), Some(AgentErrorCode::UserLlmProviderRateLimited));
+        assert!(rate.stream_error().params.is_none());
     }
 
     #[test]
