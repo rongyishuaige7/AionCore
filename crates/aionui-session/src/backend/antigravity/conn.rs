@@ -67,18 +67,25 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 ///
 /// Only non-empty lists are stored: an empty result means "not signed in" or
 /// "probe failed", which must not be cached as though it were the answer.
+///
+/// A list older than [`MODEL_CACHE_FRESH`] is still served, but the session
+/// that serves it probes again: agy adds and withdraws models, and a list
+/// kept for the life of the process went on offering withdrawn ones.
 static MODEL_CACHE: std::sync::OnceLock<ModelCache> = std::sync::OnceLock::new();
 
-type ModelCache = std::sync::RwLock<HashMap<std::path::PathBuf, Vec<ModelInfo>>>;
+type ModelCache = std::sync::RwLock<HashMap<std::path::PathBuf, (std::time::Instant, Vec<ModelInfo>)>>;
+
+const MODEL_CACHE_FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
 
 fn model_cache() -> &'static ModelCache {
     MODEL_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
 }
 
-fn cached_models(program: &std::path::Path) -> Option<Vec<ModelInfo>> {
+/// The cached list for `program`, and whether it is recent enough to skip a probe.
+fn cached_models(program: &std::path::Path) -> Option<(Vec<ModelInfo>, bool)> {
     let guard = model_cache().read().ok()?;
-    let list = guard.get(program)?;
-    (!list.is_empty()).then(|| list.clone())
+    let (stored_at, list) = guard.get(program)?;
+    (!list.is_empty()).then(|| (list.clone(), stored_at.elapsed() < MODEL_CACHE_FRESH))
 }
 
 fn store_models(program: &std::path::Path, models: &[ModelInfo]) {
@@ -88,7 +95,7 @@ fn store_models(program: &std::path::Path, models: &[ModelInfo]) {
         return;
     }
     if let Ok(mut guard) = model_cache().write() {
-        guard.insert(program.to_path_buf(), models.to_vec());
+        guard.insert(program.to_path_buf(), (std::time::Instant::now(), models.to_vec()));
     }
 }
 
@@ -443,18 +450,27 @@ impl AntigravitySessionBackend {
         // re-running `agy models` per session buys nothing and costs ~3s during
         // which `get_config_options` reports no models at all — and the frontend
         // fetches those options once, so an empty first answer leaves the picker
-        // stuck on its loading state for the whole session.
-        if let Some(cached) = cached_models(&program)
+        // stuck on its loading state for the whole session. An old list is
+        // served too, while a fresh probe replaces it.
+        let mut serving_cached = false;
+        if let Some((cached, fresh)) = cached_models(&program)
             && let Ok(mut guard) = slot.write()
         {
             *guard = cached;
-            return;
+            if fresh {
+                return;
+            }
+            serving_cached = true;
         }
 
         tokio::spawn(async move {
             let found = probe_models(&spawner, &program, &session_id, &spawn_env).await;
             if !found.is_empty() {
                 store_models(&program, &found);
+            }
+            if found.is_empty() && serving_cached {
+                // A failed re-probe keeps the list already served.
+                return;
             }
             if found.is_empty() {
                 tracing::info!(
@@ -2601,8 +2617,9 @@ mod tests {
                 reasoning_efforts: Vec::new(),
             }],
         );
-        let cached = cached_models(program).expect("a non-empty list must be cached");
+        let (cached, fresh) = cached_models(program).expect("a non-empty list must be cached");
         assert!(cached.iter().any(|m| m.id == "gemini-3.1-pro-low"));
+        assert!(fresh, "a list just stored needs no new probe");
     }
 
     #[test]
@@ -2620,8 +2637,8 @@ mod tests {
         let wrapper = std::path::Path::new("/test/bin/agy-test-wrapper");
         store_models(plain, &[model("gemini-3.1-pro-low")]);
         store_models(wrapper, &[model("hydrogen")]);
-        let plain_ids: Vec<_> = cached_models(plain).unwrap().into_iter().map(|m| m.id).collect();
-        let wrapper_ids: Vec<_> = cached_models(wrapper).unwrap().into_iter().map(|m| m.id).collect();
+        let plain_ids: Vec<_> = cached_models(plain).unwrap().0.into_iter().map(|m| m.id).collect();
+        let wrapper_ids: Vec<_> = cached_models(wrapper).unwrap().0.into_iter().map(|m| m.id).collect();
         assert_eq!(plain_ids, ["gemini-3.1-pro-low"]);
         assert_eq!(wrapper_ids, ["hydrogen"]);
         assert!(cached_models(std::path::Path::new("agy-test-never-probed")).is_none());

@@ -35,3 +35,4 @@ mod translate;
 mod wire;
 
 pub use conn::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};
+pub use models::{drop_retired_agy_models, is_retired_agy_model};

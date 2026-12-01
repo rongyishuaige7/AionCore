@@ -28,6 +28,47 @@ fn looks_like_model_id(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
+/// Model families agy has withdrawn. They still turn up after the withdrawal:
+/// in catalogs stored before it, and possibly from accounts it has not reached
+/// yet. A conversation started on one fails every turn with "model not found",
+/// so they are never offered. Gemini 3.8 Flash and Gemini 4 Argon left agy on
+/// 2026-12-01.
+const RETIRED_MODEL_FAMILIES: &[&str] = &["gemini-3.8-flash", "gemini-4-argon"];
+
+/// Whether agy no longer serves `id`: a retired family, bare or with its
+/// effort suffix (`gemini-4-argon-high`). Other models merely named after one,
+/// such as `gemini-pro-orchestrator-argon`, are left to agy's own list.
+pub fn is_retired_agy_model(id: &str) -> bool {
+    RETIRED_MODEL_FAMILIES.iter().any(|family| {
+        id.strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
+}
+
+/// Remove retired models from an agy catalog in its stored column shape,
+/// `{"available_models":[{"id":…}], "current_model_id":…}`, clearing a
+/// current model that is one of them. Anything else is left as it is.
+pub fn drop_retired_agy_models(catalog: &mut serde_json::Value) {
+    let Some(object) = catalog.as_object_mut() else {
+        return;
+    };
+    if let Some(models) = object.get_mut("available_models").and_then(|v| v.as_array_mut()) {
+        models.retain(|entry| {
+            !entry
+                .get("id")
+                .and_then(|id| id.as_str())
+                .is_some_and(is_retired_agy_model)
+        });
+    }
+    if object
+        .get("current_model_id")
+        .and_then(|id| id.as_str())
+        .is_some_and(is_retired_agy_model)
+    {
+        object.remove("current_model_id");
+    }
+}
+
 pub(crate) fn parse_agy_models(stdout: &str) -> Vec<ModelInfo> {
     stdout
         .lines()
@@ -41,7 +82,7 @@ pub(crate) fn parse_agy_models(stdout: &str) -> Vec<ModelInfo> {
             // may itself contain tabs without shifting the id.
             let mut fields = line.splitn(2, '\t');
             let id = fields.next().unwrap_or("").trim();
-            if !looks_like_model_id(id) {
+            if !looks_like_model_id(id) || is_retired_agy_model(id) {
                 return None;
             }
             let display = fields.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
@@ -123,6 +164,54 @@ async fn read_to_end(stdout: aionui_process::BoxedStdout) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_families_are_matched_with_or_without_an_effort() {
+        for id in [
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-high",
+            "gemini-4-argon-low",
+            "gemini-4-argon",
+        ] {
+            assert!(is_retired_agy_model(id), "{id}");
+        }
+        for id in [
+            "gemini-4-hydrogen-high",
+            "gemini-3.6-flash-high",
+            "gemini-3.8-flashier",
+            "gemini-pro-orchestrator-argon",
+        ] {
+            assert!(!is_retired_agy_model(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn retired_models_are_not_offered_even_when_agy_lists_them() {
+        let out = "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-argon-high\tGemini 4 Argon (High)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n";
+        let ids: Vec<String> = parse_agy_models(out).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-4-hydrogen-high"]);
+    }
+
+    #[test]
+    fn a_stored_catalog_loses_its_retired_models_and_current_pick() {
+        let mut catalog = serde_json::json!({
+            "available_models": [
+                {"id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)"},
+                {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
+            ],
+            "current_model_id": "gemini-3.8-flash-high",
+        });
+        drop_retired_agy_models(&mut catalog);
+        assert_eq!(
+            catalog,
+            serde_json::json!({"available_models": [{"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"}]})
+        );
+
+        let mut kept = serde_json::json!({"available_models": [{"id": "gemini-4-neon-high"}], "current_model_id": "gemini-4-neon-high"});
+        let before = kept.clone();
+        drop_retired_agy_models(&mut kept);
+        assert_eq!(kept, before);
+    }
 
     #[test]
     fn parses_one_id_per_line() {

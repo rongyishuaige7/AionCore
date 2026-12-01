@@ -1818,6 +1818,10 @@ pub async fn build_antigravity_instance(
     } = inputs;
 
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+    // A conversation started on a model agy has since withdrawn carries on with
+    // agy's default; asking for the old one fails every turn. The catalog check
+    // above misses this when nothing else is left in the stored catalog.
+    let model = model.filter(|id| !aionui_session::is_retired_agy_model(id));
 
     // Same MCP init surface and ordering as the claude/codex path: user servers
     // resolved from the repo, plus the inline snapshot, with the team

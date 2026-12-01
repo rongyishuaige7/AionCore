@@ -797,6 +797,14 @@ fn decode_row(
     let persisted_backend = row.backend.as_deref().unwrap_or("");
     let runtime_backend = aionui_db::runtime_backend_for_agent(&row);
     let persisted_agent_capabilities = parse_json(row.agent_capabilities.as_deref(), "agent_capabilities");
+    let mut available_models = parse_json(row.available_models.as_deref(), "available_models");
+    // A catalog stored before agy withdrew a model would keep offering it, and
+    // would vouch for it when a session checks a stored pick against the catalog.
+    if runtime_backend == "antigravity"
+        && let Some(catalog) = available_models.as_mut()
+    {
+        aionui_session::drop_retired_agy_models(catalog);
+    }
     let handshake = AgentHandshake {
         agent_capabilities: crate::effective_agent_capabilities(
             &runtime_backend,
@@ -805,7 +813,7 @@ fn decode_row(
         auth_methods: parse_json(row.auth_methods.as_deref(), "auth_methods"),
         config_options: parse_json(row.config_options.as_deref(), "config_options"),
         available_modes: parse_json(row.available_modes.as_deref(), "available_modes"),
-        available_models: parse_json(row.available_models.as_deref(), "available_models"),
+        available_models,
         available_commands: parse_json(row.available_commands.as_deref(), "available_commands"),
     };
 

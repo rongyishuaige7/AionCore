@@ -65,7 +65,8 @@ pub use backend::{
     TransitionReason, VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift,
     VersionVerdict, acp_capabilities, antigravity_capabilities, backend_capability_descriptor,
     backend_capability_descriptors, classify_cli_version, codex_capabilities, codex_shell_environment_policy_args,
-    command_name, effective_agent_capabilities, parse_cli_version, rehydrate, slash_command_name, version_drift,
+    command_name, drop_retired_agy_models, effective_agent_capabilities, is_retired_agy_model, parse_cli_version,
+    rehydrate, slash_command_name, version_drift,
 };
 pub use capability::{
     BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModeSwitchEffect, ModelInfo, PromptAcceptedSource,
